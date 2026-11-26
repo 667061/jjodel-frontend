@@ -13,6 +13,8 @@ export interface ProjectFormData {
   name: string;
   description: string;
   type: 'private' | 'public' | 'collaborative';
+  /** Thesis MLM extension (architecture §2.2): 'mlm' creates a multi-level project; absent means two-level. */
+  language?: 'mlm';
 }
 
 export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
@@ -143,6 +145,44 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
                 onChange={(e) => setFormData({ ...formData, description: e.target.value })}
                 disabled={isSubmitting}
               />
+            </div>
+
+            {/* Language (thesis MLM extension, architecture §2.2): two-level by default */}
+            <div className="form-group">
+              <label>Language</label>
+              <div className="radio-group">
+                <label className={`radio-card ${formData.language !== 'mlm' ? 'selected' : ''}`}>
+                  <input
+                    type="radio"
+                    name="projectLanguage"
+                    value="two-level"
+                    checked={formData.language !== 'mlm'}
+                    onChange={() => setFormData({ ...formData, language: undefined })}
+                    disabled={isSubmitting}
+                  />
+                  <div className="radio-card-content">
+                    <div className="radio-card-text">
+                      <span className="radio-card-title">two-level</span>
+                    </div>
+                  </div>
+                </label>
+
+                <label className={`radio-card ${formData.language === 'mlm' ? 'selected' : ''}`}>
+                  <input
+                    type="radio"
+                    name="projectLanguage"
+                    value="mlm"
+                    checked={formData.language === 'mlm'}
+                    onChange={() => setFormData({ ...formData, language: 'mlm' })}
+                    disabled={isSubmitting}
+                  />
+                  <div className="radio-card-content">
+                    <div className="radio-card-text">
+                      <span className="radio-card-title">multi-level (MLM)</span>
+                    </div>
+                  </div>
+                </label>
+              </div>
             </div>
 
             {/* Project Type */}
