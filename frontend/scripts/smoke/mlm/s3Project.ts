@@ -9,6 +9,13 @@
  * one view per MLM_VIEWS entry.
  * A negative control (P12) runs the FR-1.1 predicate on an O0 with level 1 and must reject it.
  *
+ * Task 16: dashboard -> New Project -> language "multi-level (MLM)", name "Bicycle" -> the page enters the project, the
+ * language is built on that first open, and the deep model opens in the MLM tab (.mlm-tab with the canvas and the MLM
+ * column, sections Levels, Selection, Problems), with O0 (FR-1.1); no palette (FR-11.1, tab part); no Duplicate
+ * button, and copy then paste adds no node (§6.3); open2 on the MLM language metamodel opens nothing and warns; a
+ * two-level project opens in the ordinary tab with no MLM tab or column (FR-11.2), also after its metamodel is
+ * renamed "MLM language" (Review Focus 5). A negative control (P12) runs the "ordinary tab" predicate on an MLM tab.
+ *
  * Expected on the branch head: only PASS lines, `CONTROL ok ...`, `SUMMARY pass=<n> fail=0 controls_ok=<n> controls_broken=0`.
  *
  *   PROBE_URL=http://localhost:3075 MLM_BROWSER=msedge \
@@ -131,10 +138,186 @@ async function task15(page: Page): Promise<void> {
     control('negative control (P12): FR-1.1 accepts an O0 with level 1', fr11({ ...b, roots: b.roots.map((r) => ({ ...r, level: 1 })) }));
 }
 
+// ---------------------------------------------------------------- Task 16
+
+const TAB = '.dock-tabpane-active .mlm-tab';
+const DM = '/src/components/abstract/DockManager.tsx';
+
+/** New Project through the dashboard dialog. The name field is addressed by id: once a project exists, the
+ *  dashboard's search box is the first text input (lib.ts `createProject` fills the first one; probe 3 of Task 15).
+ *  `mlm` picks the "multi-level (MLM)" language. Returns false when a step of the dialog is missing. */
+async function newProjectThroughDialog(page: Page, name: string, mlm: boolean): Promise<boolean> {
+    await dashboard(page);
+    await page.locator('button', { hasText: 'New Project' }).first().click();
+    const field = page.locator('#project-name');
+    if (!(await field.waitFor({ state: 'visible', timeout: 10000 }).then(() => true, () => false))) return false;
+    await field.fill(name);
+    if (mlm) {
+        const choice = page.locator('.dialog-content label', { hasText: 'multi-level (MLM)' }).first();
+        if (!(await choice.waitFor({ state: 'visible', timeout: 5000 }).then(() => true, () => false))) {
+            await page.keyboard.press('Escape');
+            return false;
+        }
+        await choice.click();
+    }
+    await page.locator('.dialog-content button', { hasText: /^\s*Create/ }).last().click();
+    return true;
+}
+
+/** What the active tab shows. */
+async function activeTab(page: Page): Promise<{ mlmTab: number; canvas: number; column: number; headings: string[]; palette: number; duplicate: number; editor: number; title: string }> {
+    return page.evaluate((tab: string) => {
+        const t = document.querySelector(tab);
+        const pane = document.querySelector('.dock-tabpane-active');
+        return {
+            mlmTab: document.querySelectorAll(tab).length,
+            canvas: t ? t.querySelectorAll('.react-flow').length : 0,
+            column: document.querySelectorAll('.dock-tabpane-active .mlm-column').length,
+            headings: t ? [...t.querySelectorAll('.mlm-column summary')].map((e) => (e.textContent || '').trim()) : [],
+            palette: t ? t.querySelectorAll('.editor-v2-palette').length : 0,
+            duplicate: t ? t.querySelectorAll('button[title="Duplicate selected"]').length : 0,
+            editor: pane ? pane.querySelectorAll('.editor-v2').length : 0,
+            title: (document.querySelector('.dock-tab-active') as HTMLElement | null)?.textContent?.trim() ?? '',
+        };
+    }, TAB);
+}
+
+/** The MLM project of FR-1.1, through the dialog; returns its id once the MLM tab is up, or null. */
+async function task16Mlm(page: Page): Promise<string | null> {
+    const ok = await newProjectThroughDialog(page, NAME, true);
+    const pid = ok && await waitUntil(page, () => /#\/project\?id=/.test(location.hash), undefined, 30000)
+        ? await page.evaluate(() => new URLSearchParams(location.hash.split('?')[1] ?? '').get('id')) : null;
+    const loaded = !!pid && await waitProjectLoaded(page, pid);
+    const tabUp = loaded && await waitUntil(page, (sel: string) => document.querySelectorAll(`${sel} .react-flow`).length === 1, TAB, WAIT_MS);
+    await page.waitForTimeout(2000);
+    const t = await activeTab(page);
+    const b = pid && loaded ? await readBuilt(page, pid) : null;
+    check('T16 FR-1.1 New Project "multi-level (MLM)" named Bicycle opens the MLM tab with the canvas and the MLM column, and the deep model has O0',
+        !!b && tabUp && t.mlmTab === 1 && t.canvas === 1 && t.column === 1 && fr11(b) && b.roots[0].name === 'O0' && b.models.length === 1 && b.models[0].name === NAME,
+        JSON.stringify({ dialog: ok, pid, loaded, tabUp, tab: t, roots: b?.roots, models: b?.models.map((m) => m.name) }));
+    check('T16 the MLM column has the sections Levels, Selection and Problems', JSON.stringify(t.headings) === JSON.stringify(['Levels', 'Selection', 'Problems']),
+        JSON.stringify(t.headings));
+    check('T16 FR-11.1 (tab part) no palette of linguistic metaclasses in the MLM tab', t.mlmTab === 1 && t.palette === 0, JSON.stringify(t));
+    check('T16 Duplicate off: no Duplicate button in the MLM tab toolbar', t.mlmTab === 1 && t.canvas === 1 && t.duplicate === 0, JSON.stringify(t));
+    // Copy and paste on a selected node adds no node and no object.
+    const counts = () => page.evaluate((a: string[]) => {
+        const idl = (window as any).store.getState().idlookup;
+        const m = Object.values(idl).find((d: any) => d?.className === 'DModel' && d.name === a[1] && d.isMetamodel === false) as any;
+        return { nodes: document.querySelectorAll(`${a[0]} .react-flow__node`).length, objects: Object.values(idl).filter((d: any) => d?.className === 'DObject' && m && (() => {
+            for (let cur: any = d, n = 0; cur && n < 50; cur = idl[cur.father], n++) if (cur.id === m.id) return true;
+            return false;
+        })()).length };
+    }, [TAB, NAME]);
+    let copyOk = false; let detail = '';
+    try {
+        const before = await counts();
+        const node = page.locator(`${TAB} .react-flow__node`).first();
+        const box = await node.boundingBox({ timeout: 5000 });
+        if (!box) throw new Error('no node on the MLM canvas');
+        await page.mouse.click(box.x + box.width / 2, box.y + box.height - 6);
+        await page.waitForTimeout(400);
+        const mod = process.platform === 'darwin' ? 'Meta' : 'Control';
+        await page.keyboard.press(`${mod}+c`);
+        await page.waitForTimeout(400);
+        await page.keyboard.press(`${mod}+v`);
+        await page.waitForTimeout(2500);
+        const after = await counts();
+        copyOk = t.mlmTab === 1 && before.nodes >= 1 && after.nodes === before.nodes && after.objects === before.objects;
+        detail = JSON.stringify({ before, after });
+    } catch (e) { detail = e instanceof Error ? e.message.split('\n')[0] : String(e); }
+    check('T16 Duplicate off: Ctrl/Cmd+C then Ctrl/Cmd+V on a selected node adds no node', copyOk, detail);
+    return pid;
+}
+
+/** open2 on the MLM language metamodel opens nothing and logs a warning. */
+async function task16Language(page: Page, warnings: string[]): Promise<void> {
+    const r = await page.evaluate(async (dm: string) => {
+        const w = window as any;
+        const idl = w.store.getState().idlookup;
+        const mm = (w.LProject.getProject().metamodels ?? []).find((m: any) => idl[m.id]?._state?.mlm?.role === 'language');
+        if (!mm) return { ok: false, why: 'no language metamodel' };
+        const tabs = () => [...document.querySelectorAll('.dock-tab')].map((e) => (e.textContent || '').trim());
+        const before = tabs();
+        // The app's own DockManager (registered by @RuntimeAccessible): after a hot update the bare module URL is a second
+        // instance whose dock is null, where open2 can never open anything.
+        const D = w.defaultContext?.DockManager ?? (await import(dm)).default;
+        if (!D.dock) return { ok: false, why: 'DockManager without a dock' };
+        await D.open2(mm);
+        await new Promise((res) => setTimeout(res, 1500));
+        return { ok: true, before, after: tabs(), mm: mm.id };
+    }, DM).catch((e: unknown) => ({ ok: false, why: String(e) }));
+    const warned = warnings.some((x) => /open2/.test(x) && /MLM language/.test(x));
+    check('T16 open2 on the MLM language metamodel opens nothing and logs a warning',
+        (r as any).ok && JSON.stringify((r as any).before) === JSON.stringify((r as any).after) && warned, JSON.stringify({ r, warnings: warnings.filter((x) => /open2/.test(x)) }));
+}
+
+/** A two-level project (Task 12's shape: a metamodel with a class, a model of it), opened in its tab; returns ids. */
+async function twoLevel(page: Page): Promise<{ pid: string; modelId: string; mmId: string } | null> {
+    const name = `S3_TWO_${Date.now()}`;
+    if (!(await newProjectThroughDialog(page, name, false))) return null;
+    const stored = await waitUntil(page, (n: string) => (JSON.parse(localStorage.getItem('projects') || '[]') as any[]).some((p) => p.name === n), name, 30000);
+    if (!stored) return null;
+    const pid = await page.evaluate((n: string) => (JSON.parse(localStorage.getItem('projects') || '[]') as any[]).filter((p) => p.name === n).pop()?.id as string, name);
+    await openProject(page, pid);
+    const ids = await page.evaluate(async () => {
+        const w = window as any;
+        const nb = await import('/src/pages/components/Navbar.tsx');
+        const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+        const until = async (f: () => any) => { for (let i = 0; i < 600; i++) { const v = f(); if (v) return v; await sleep(50); } return null; };
+        nb.createM2(w.LProject.getProject(), 's3_mm');
+        const mm = await until(() => w.LProject.getProject().metamodels.find((m: any) => m.name === 's3_mm' && m.packages.length === 1));
+        if (!mm) return null;
+        await sleep(1000);
+        mm.packages[0].addClass('Thing');
+        await until(() => mm.packages[0].classes.some((c: any) => c.name === 'Thing'));
+        nb.createM1(w.LProject.getProject(), w.LProject.getProject().metamodels.find((m: any) => m.name === 's3_mm'), true, 's3_m');
+        const m = await until(() => w.LProject.getProject().models.find((x: any) => x.name === 's3_m'));
+        return m ? { modelId: m.id as string, mmId: mm.id as string } : null;
+    });
+    return ids ? { pid, ...ids } : null;
+}
+
+/** FR-11.2 and Review Focus 5. */
+async function task16TwoLevel(page: Page): Promise<void> {
+    const tl = await twoLevel(page);
+    if (!tl) { check('T16 FR-11.2 a two-level project opens in the ordinary model tab, with no MLM tab or column', false, 'two-level project not built'); return; }
+    await waitUntil(page, () => document.querySelectorAll('.dock-tabpane-active .editor-v2').length === 1, undefined, 30000);
+    await page.waitForTimeout(1500);
+    const t = await activeTab(page);
+    const ordinary = (x: typeof t) => x.editor === 1 && x.mlmTab === 0 && x.column === 0 && /s3_m/.test(x.title);
+    check('T16 FR-11.2 a two-level project opens in the ordinary model tab, with no MLM tab or column', ordinary(t), JSON.stringify(t));
+    // Negative control (P12): the predicate must reject the state of an MLM tab.
+    control('negative control (P12): "ordinary tab" accepts a tab with .mlm-tab and an MLM column', ordinary({ ...t, mlmTab: 1, column: 1 }));
+    // Review Focus 5: rename the two-level metamodel "MLM language", close and reopen the model.
+    const reopened = await page.evaluate(async (a: string[]) => {
+        const w = window as any;
+        const [mmId, modelId, dm] = a;
+        w.LPointerTargetable.fromPointer(mmId).name = 'MLM language';
+        await new Promise((r) => setTimeout(r, 800));
+        const D = w.defaultContext?.DockManager ?? (await import(dm)).default;
+        if (!D.dock) return 'ERR DockManager without a dock';
+        D.closeTab(modelId);
+        await new Promise((r) => setTimeout(r, 800));
+        await D.open2(w.LPointerTargetable.fromPointer(modelId));
+        return w.store.getState().idlookup[mmId]?.name as string;
+    }, [tl.mmId, tl.modelId, DM]).catch((e: unknown) => `ERR ${String(e)}`);
+    await waitUntil(page, () => document.querySelectorAll('.dock-tabpane-active .editor-v2').length === 1, undefined, 30000);
+    await page.waitForTimeout(1500);
+    const t2 = await activeTab(page);
+    check('T16 Review Focus 5 a two-level metamodel renamed "MLM language" still opens its model in the ordinary tab',
+        reopened === 'MLM language' && ordinary(t2), JSON.stringify({ reopened, tab: t2 }));
+}
+
 async function main(): Promise<number> {
     const { browser, page } = await launch();
+    const warnings: string[] = [];
+    page.on('console', (m) => { if (m.type() === 'warning') warnings.push(m.text().slice(0, 300)); });
     try {
         await task15(page);
+        const pid = await task16Mlm(page);
+        if (pid) await task16Language(page, warnings);
+        else check('T16 open2 on the MLM language metamodel opens nothing and logs a warning', false, 'no MLM project');
+        await task16TwoLevel(page);
     } catch (e) {
         check('s3Project ran to the end', false, e instanceof Error ? e.stack ?? e.message : String(e));
     } finally {

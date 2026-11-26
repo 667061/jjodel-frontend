@@ -13,7 +13,8 @@
  * activates it. Classes and features are looked up by name (ids differ on every build, T2.1 §9); every step waits
  * until the store shows its result (settle.ts).
  */
-import { DModel, DViewElement, DViewPoint, LModel as LModelClass, LPointerTargetable, R, Selectors, SetFieldAction, store } from '../../../joiner';
+import { DModel, DViewElement, DViewPoint, LModel as LModelClass, LPointerTargetable, LProject as LProjectClass, R, Selectors, SetFieldAction, U, store } from '../../../joiner';
+import { JjodelEvents } from '../../../events/registry';
 import type { LModel, LProject } from '../../../joiner';
 import { ProjectsApi } from '../../../api/persistance';
 import { createM1 } from '../../../pages/components/Navbar';
@@ -167,6 +168,43 @@ export async function buildMlmLanguage(project: LProject, deepModelName: string)
     // Both markers read back from the store.
     await waitFor('the markers', () => idl()[metamodelId]?._state?.mlm?.role === 'language' && idl()[deepModelId]?._state?.mlm?.role === 'deepModel', STEP_MS);
     return { metamodelId, deepModelId, topLevelId, viewpointId, packageId };
+}
+
+let autoOpenInstalled = false;
+let autoOpenRunning = false;
+
+/** The first open of a new MLM project (choices C1-C3): when the project named by the sessionStorage flag has
+ *  loaded, clear the flag, build the language into it, save it (silent), and open the deep model with `open`. */
+async function runAutoOpen(open: (model: LModel) => unknown): Promise<void> {
+    let flag: { projectId?: string; name?: string } | null = null;
+    try { flag = JSON.parse(sessionStorage.getItem(MLM_OPEN_ON_LOAD_KEY) || 'null'); } catch { flag = null; }
+    if (!flag?.projectId) return; // the common case: no new MLM project, nothing is read from the store
+    if (autoOpenRunning || ProjectsApi.isLoading || ProjectsApi.loadError) return;
+    const project = LProjectClass.getProject();
+    if (!project || project.id !== flag.projectId) return;
+    autoOpenRunning = true;
+    try {
+        sessionStorage.removeItem(MLM_OPEN_ON_LOAD_KEY);
+        const built = await buildMlmLanguage(project, flag.name || String(project.name || 'Deep model'));
+        await ProjectsApi.save(L<LProject>(flag.projectId), { silent: true });
+        await open(L<LModel>(built.deepModelId));
+    } catch (e) {
+        console.error('[mlm] building the MLM language on the first open failed', e);
+        U.alert('e', 'MLM project', `The MLM language could not be built: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+        autoOpenRunning = false;
+    }
+}
+
+/** Installs the first-open handler once (called by DockManager.tsx, which passes its `open2`). */
+export function installMlmAutoOpen(open: (model: LModel) => unknown): void {
+    if (autoOpenInstalled || typeof window === 'undefined') return;
+    autoOpenInstalled = true;
+    // PROJECT_OPEN_CHANGED is dispatched from inside a store transaction (redux/reducer/reducer.ts stateInitializer,
+    // checkLoaded), where reading the store throws: run after it.
+    const later = () => { setTimeout(() => { void runAutoOpen(open); }, 0); };
+    window.addEventListener(JjodelEvents.PROJECT_OPEN_CHANGED, later);
+    later();
 }
 
 /** Creates the project of an MLM project as ProjectsApi.create does, flags it for the build on its first open, and
