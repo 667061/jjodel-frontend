@@ -42,13 +42,18 @@ const L = <T>(id: Id): T => LPointerTargetable.fromPointer(id as never) as unkno
 const ids = (p: unknown): string[] => (Array.isArray(p) ? (p as string[]) : []);
 const named = (list: unknown, name: string): Raw | undefined => ids(list).map((x) => idl()[x]).find((d) => d?.name === name);
 
-/** Creates the project as ProjectsApi.create does and returns its id (the id is the one record it added). */
+/** Creates the project as ProjectsApi.create does and returns its id: the one DProject record it added. Not looked up
+ *  by name: DProject.new renames a taken name (e.g. "Bicycle2"; review finding 1 of run S3-M0). */
 async function createProjectKeepId(form: { name: string; type: 'private' | 'public' | 'collaborative' }): Promise<Id> {
-    const known = new Set(ids((store.getState() as unknown as { projects?: string[] }).projects));
     const listed = () => (Object.values(idl()) as Raw[]).filter((d) => d?.className === 'DProject').map((d) => d.id as string);
-    for (const id of listed()) known.add(id);
+    const known = new Set(listed());
     await ProjectsApi.create(form.type, form.name, [], [], undefined);
-    return waitFor('the new project in the store', () => listed().find((id) => !known.has(id) && idl()[id]?.name === form.name), STEP_MS);
+    const added = await waitFor('the new project in the store', () => {
+        const fresh = listed().filter((id) => !known.has(id));
+        return fresh.length > 0 ? fresh : undefined;
+    }, STEP_MS);
+    if (added.length !== 1) throw new Error(`createMlmProject: expected one new project, found ${added.length}`);
+    return added[0];
 }
 
 /** Adds the classes, then their features, supertypes and abstract flags, of LANGUAGE_CLASSES to the package. */
@@ -174,7 +179,9 @@ let autoOpenInstalled = false;
 let autoOpenRunning = false;
 
 /** The first open of a new MLM project (choices C1-C3): when the project named by the sessionStorage flag has
- *  loaded, clear the flag, build the language into it, save it (silent), and open the deep model with `open`. */
+ *  loaded, build the language into it, save it (silent), clear the flag, and open the deep model with `open`.
+ *  The flag is cleared only after the save, so a build that fails or is cut off by a reload is retried on the next
+ *  open of the project, from its persisted state, which is still the empty project (review finding 2 of run S3-M0). */
 async function runAutoOpen(open: (model: LModel) => unknown): Promise<void> {
     let flag: { projectId?: string; name?: string } | null = null;
     try { flag = JSON.parse(sessionStorage.getItem(MLM_OPEN_ON_LOAD_KEY) || 'null'); } catch { flag = null; }
@@ -184,9 +191,9 @@ async function runAutoOpen(open: (model: LModel) => unknown): Promise<void> {
     if (!project || project.id !== flag.projectId) return;
     autoOpenRunning = true;
     try {
-        sessionStorage.removeItem(MLM_OPEN_ON_LOAD_KEY);
         const built = await buildMlmLanguage(project, flag.name || String(project.name || 'Deep model'));
         await ProjectsApi.save(L<LProject>(flag.projectId), { silent: true });
+        sessionStorage.removeItem(MLM_OPEN_ON_LOAD_KEY);
         await open(L<LModel>(built.deepModelId));
     } catch (e) {
         console.error('[mlm] building the MLM language on the first open failed', e);

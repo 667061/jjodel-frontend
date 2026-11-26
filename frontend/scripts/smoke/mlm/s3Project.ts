@@ -73,7 +73,7 @@ async function readBuilt(page: Page, pid: string): Promise<Built> {
         const models = (p?.models ?? []).map((id: string) => idl[id]).filter(Boolean)
             .map((m: any) => ({ id: m.id, name: m.name, instanceofMm: (Array.isArray(m.instanceof) ? m.instanceof[0] : m.instanceof) ?? null,
                 marker: m._state?.mlm ?? null, packages: (m.packages ?? []).map((pk: string) => idl[pk]?.name) }));
-        const deep = models.find((m: any) => m.name === 'Bicycle');
+        const deep = models.find((m: any) => m.marker?.role === 'deepModel');
         let roots: any[] = [];
         if (deep) {
             const dm = reader.readDeepModel(w.store.getState(), deep.id);
@@ -240,6 +240,42 @@ async function task16Mlm(page: Page): Promise<string | null> {
     return pid;
 }
 
+/** Review finding 1: a second MLM project with a name that is already taken (Jjodel renames the project, e.g.
+ *  "Bicycle2") is still created as an MLM project, and its deep model opens in the MLM tab. */
+async function task16SameName(page: Page): Promise<void> {
+    const ok = await newProjectThroughDialog(page, NAME, true);
+    const pid = ok && await waitUntil(page, () => /#\/project\?id=/.test(location.hash), undefined, 30000)
+        ? await page.evaluate(() => new URLSearchParams(location.hash.split('?')[1] ?? '').get('id')) : null;
+    const loaded = !!pid && await waitProjectLoaded(page, pid);
+    const tabUp = loaded && await waitUntil(page, (sel: string) => document.querySelectorAll(`${sel} .react-flow__node`).length >= 1, TAB, WAIT_MS);
+    const b = pid && loaded ? await readBuilt(page, pid) : null;
+    const name = pid ? await page.evaluate((id: string) => (window as any).store.getState().idlookup[id]?.name, pid) : null;
+    check('T16 review 1: a second MLM project named Bicycle (name taken) is created as MLM and opens in the MLM tab',
+        !!b && tabUp && fr11(b) && b.models.length === 1 && (b.models[0].marker as any)?.role === 'deepModel',
+        JSON.stringify({ dialog: ok, pid, projectName: name, loaded, tabUp, models: b?.models.map((m) => m.name) }));
+}
+
+/** Review finding 2: a first-open build that is interrupted (the page reloads mid-build) is retried on the next open. */
+async function task16Interrupted(page: Page): Promise<void> {
+    const name = `S3_RETRY_${Date.now()}`;
+    const ok = await newProjectThroughDialog(page, name, true);
+    const pid = ok && await waitUntil(page, () => /#\/project\?id=/.test(location.hash), undefined, 30000)
+        ? await page.evaluate(() => new URLSearchParams(location.hash.split('?')[1] ?? '').get('id')) : null;
+    // Mid-build: the language metamodel exists, the deep model does not yet.
+    const mid = !!pid && await waitUntil(page, () => {
+        const idl = (window as any).store?.getState?.().idlookup ?? {};
+        const ms = Object.values(idl) as any[];
+        return ms.some((d) => d?.className === 'DModel' && d.name === 'MLM language') && !ms.some((d) => d?.className === 'DModel' && d.isMetamodel === false);
+    }, undefined, WAIT_MS);
+    if (mid) await page.reload({ waitUntil: 'domcontentloaded', timeout: 300000 });
+    const loaded = !!pid && await waitProjectLoaded(page, pid);
+    const tabUp = loaded && await waitUntil(page, (sel: string) => document.querySelectorAll(`${sel} .react-flow__node`).length >= 1, TAB, WAIT_MS);
+    const b = pid && loaded ? await readBuilt(page, pid) : null;
+    check('T16 review 2: a first-open build interrupted by a reload is retried, and the deep model opens in the MLM tab',
+        mid && !!b && tabUp && fr11(b) && b.metamodels.length === 1 && b.models.length === 1,
+        JSON.stringify({ dialog: ok, pid, reloadedMidBuild: mid, loaded, tabUp, metamodels: b?.metamodels.map((m) => m.name), models: b?.models.map((m) => m.name) }));
+}
+
 /** open2 on the MLM language metamodel opens nothing and logs a warning. */
 async function task16Language(page: Page, warnings: string[]): Promise<void> {
     const r = await page.evaluate(async (dm: string) => {
@@ -328,6 +364,8 @@ async function main(): Promise<number> {
         const pid = await task16Mlm(page);
         if (pid) await task16Language(page, warnings);
         else check('T16 open2 on the MLM language metamodel opens nothing and logs a warning', false, 'no MLM project');
+        await task16SameName(page);
+        await task16Interrupted(page);
         await task16TwoLevel(page);
     } catch (e) {
         check('s3Project ran to the end', false, e instanceof Error ? e.stack ?? e.message : String(e));
