@@ -197,6 +197,17 @@ async function task16Mlm(page: Page): Promise<string | null> {
         JSON.stringify({ dialog: ok, pid, loaded, tabUp, tab: t, roots: b?.roots, models: b?.models.map((m) => m.name) }));
     check('T16 the MLM column has the sections Levels, Selection and Problems', JSON.stringify(t.headings) === JSON.stringify(['Levels', 'Selection', 'Problems']),
         JSON.stringify(t.headings));
+    // The headings must be seen, not only be in the DOM: Jjodel's floating right panel covered a column on the right (choice C4).
+    const seen = await page.evaluate((tab: string) => {
+        const col = document.querySelector(`${tab} .mlm-column`);
+        if (!col) return [];
+        return [...col.querySelectorAll('summary')].map((s) => {
+            const b = s.getBoundingClientRect();
+            const top = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+            return { text: (s.textContent || '').trim(), visible: !!top && col.contains(top), coveredBy: top && !col.contains(top) ? String((top as HTMLElement).className).slice(0, 60) : null };
+        });
+    }, TAB);
+    check('T16 the MLM column section headings are visible, not under another panel', seen.length === 3 && seen.every((h) => h.visible), JSON.stringify(seen));
     check('T16 FR-11.1 (tab part) no palette of linguistic metaclasses in the MLM tab', t.mlmTab === 1 && t.palette === 0, JSON.stringify(t));
     check('T16 Duplicate off: no Duplicate button in the MLM tab toolbar', t.mlmTab === 1 && t.canvas === 1 && t.duplicate === 0, JSON.stringify(t));
     // Copy and paste on a selected node adds no node and no object.

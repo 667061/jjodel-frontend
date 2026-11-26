@@ -40,6 +40,8 @@ function MlmTabComponent({ model, graph }: AllProps): JSX.Element {
     return (
         <div className="mlm-tab w-100 h-100" style={{ display: 'flex', overflow: 'hidden' }}>
             <ContextMenu graph={graph.id} />
+            {/* Left of the canvas, where the hidden palette would be: on the right, Jjodel's floating panel covers it (choice C4). */}
+            <MlmColumn modelid={model.id} />
             {/* The flow branch of EditorSwitch.tsx. */}
             <div style={{ flex: '1 1 auto', minWidth: 0, height: '100%' }}>
                 <ActiveEditorProvider>
@@ -50,7 +52,6 @@ function MlmTabComponent({ model, graph }: AllProps): JSX.Element {
                     </div>
                 </ActiveEditorProvider>
             </div>
-            <MlmColumn modelid={model.id} />
         </div>
     );
 }
