@@ -18,7 +18,7 @@
  */
 
 import type { Page } from '@playwright/test';
-import { URL, WAIT_MS, check, control, launch, summary } from './lib.ts';
+import { URL, WAIT_MS, check, control, createProject, launch, openProject, summary } from './lib.ts';
 import { LANGUAGE_CLASSES } from '../../../src/model/mlm/languageSpec.ts';
 
 const BUILDER = '/src/components/mlm/shell/languageBuilder.ts';
@@ -177,8 +177,161 @@ async function q153(page: Page): Promise<void> {
     });
 }
 
+// ---- Task 16 -------------------------------------------------------------------------------------------------------
+
+/** Set once `.mlm-tab` was seen in this run: the positive control of the absence checks below (CLAUDE.md §5). */
+let mlmTabSeen = false;
+const consoleWarnings: string[] = [];
+const MOD = process.platform === 'darwin' ? 'Meta' : 'Control';
+const TABS = () => [...document.querySelectorAll('.dock-tab .tab-title[data-type]')].map((e) => ({ type: (e as HTMLElement).dataset.type ?? '', text: (e.textContent ?? '').trim() }));
+
+/** New Project through the dashboard dialog; `mlm` picks Language "multi-level (MLM)". Returns the id of the project
+ *  that opened, or null (two-level projects do not open by themselves). */
+async function uiCreate(page: Page, name: string, opts: { mlm: boolean; type?: string }): Promise<string | null> {
+    await dashboard(page);
+    await page.locator('button', { hasText: 'New Project' }).first().click();
+    await page.locator('#project-name').waitFor({ state: 'visible', timeout: WAIT_MS });
+    await page.locator('#project-name').fill(name);
+    if (opts.mlm) await page.locator('label', { hasText: 'multi-level (MLM)' }).first().click({ timeout: 5000 });
+    if (opts.type) await page.locator('label', { hasText: opts.type }).first().click({ timeout: 5000 });
+    await page.locator('button', { hasText: /^Create/ }).last().click();
+    if (!opts.mlm) return null;
+    await page.waitForFunction(() => /project\?id=/.test(location.hash), undefined, { timeout: WAIT_MS });
+    const pid = await page.evaluate(() => new URLSearchParams(location.hash.split('?')[1] ?? '').get('id'));
+    await page.waitForFunction((id: string) => (window as any).LProject?.getProject?.()?.id === id, pid, { timeout: WAIT_MS });
+    await page.addStyleTag({ content: '.notification-widget, .notification-content, .donation-banner { pointer-events: none !important; display: none !important; }' }).catch(() => {});
+    await page.locator('.dock-tabpane-active .mlm-tab').first().waitFor({ state: 'visible', timeout: WAIT_MS }).catch(() => undefined);
+    await page.waitForTimeout(2500);
+    return pid;
+}
+
+async function task16(page: Page): Promise<void> {
+    page.on('console', (m) => { if (m.type() === 'warning') consoleWarnings.push(m.text()); });
+    const pid = await uiCreate(page, 'Bicycle', { mlm: true }).catch((e: unknown) => { console.log(`INFO uiCreate: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}`); return null; });
+    const s = pid ? await inspect(page) : null;
+    const deep = (s?.models ?? []).find((m) => m.name === 'Bicycle');
+    const T = '.dock-tabpane-active .mlm-tab';
+    const tabCount = await page.locator(T).count();
+    if (tabCount === 1) mlmTabSeen = true;
+
+    await step('FR-1.1 New Project, multi-level (MLM), "Bicycle": the MLM tab opens with the canvas, the MLM column and O0', async () => {
+        const c = { tab: tabCount, canvas: await page.locator(`${T} .react-flow`).count(), column: await page.locator(`${T} .mlm-column`).count(),
+            o0Node: await page.locator(`${T} .react-flow__node`, { hasText: 'O0' }).count() };
+        return [c.tab === 1 && c.canvas === 1 && c.column === 1 && c.o0Node >= 1 && !!deep && o0Ok(deep.roots), JSON.stringify({ pid, ...c, roots: deep?.roots })];
+    });
+    await step('Q15.2/Q16.3 one editor tab: Bicycle, model-tab title with conformance indicator', async () => {
+        const tabs = await page.evaluate(TABS);
+        // The indicator renders nothing for a conformant model (ConformanceIndicator.tsx:39), so its absence here is not checked.
+        return [tabCount === 1 && tabs.length === 1 && tabs[0].type === 'model' && tabs[0].text.startsWith('Bicycle'), JSON.stringify(tabs)];
+    });
+    await step('FR-11.1 no palette of linguistic metaclasses in the MLM tab', async () =>
+        [tabCount === 1 && (await page.locator(`${T} .editor-v2-palette`).count()) === 0, `palettes=${await page.locator(`${T} .editor-v2-palette`).count()}`]);
+    await step('§6.3 no Duplicate in the MLM toolbar; Ctrl/Cmd+C then V on O0 adds no node', async () => {
+        const dup = await page.locator(`${T} button[title="Duplicate selected"]`).count();
+        const objs = () => page.evaluate((id: string) => (window as any).store.getState().idlookup[id]?.objects?.length ?? -1, deep?.id ?? '');
+        const nodes = () => page.locator(`${T} .react-flow__node`).count();
+        const before = { objs: await objs(), nodes: await nodes() };
+        const box = await page.locator(`${T} .react-flow__node`, { hasText: 'O0' }).first().boundingBox();
+        if (!box) throw new Error('no O0 node');
+        await page.mouse.click(box.x + box.width / 2, box.y + box.height - 6);
+        await page.waitForTimeout(400);
+        await page.keyboard.press(`${MOD}+c`);
+        await page.waitForTimeout(400);
+        await page.keyboard.press(`${MOD}+v`);
+        await page.waitForTimeout(2000);
+        const after = { objs: await objs(), nodes: await nodes() };
+        return [tabCount === 1 && dup === 0 && before.objs === 1 && after.objs === 1 && after.nodes === before.nodes, JSON.stringify({ dup, before, after })];
+    });
+    await step('FR-11 MLM column: Levels, Selection, Problems, expanded (Q16.1) and collapsible', async () => {
+        const read = () => page.evaluate((t: string) => [...document.querySelectorAll(`${t} .mlm-column .mlm-column__heading`)]
+            .map((h) => ({ text: (h.textContent ?? '').trim(), expanded: h.getAttribute('aria-expanded') })), T);
+        const first = await read();
+        const heading = page.locator(`${T} .mlm-column .mlm-column__heading`).first();
+        await heading.click({ timeout: 5000 });
+        const collapsed = (await read())[0]?.expanded;
+        await heading.click({ timeout: 5000 });
+        const reopened = (await read())[0]?.expanded;
+        const ok = JSON.stringify(first.map((h) => h.text)) === '["Levels","Selection","Problems"]' && first.every((h) => h.expanded === 'true')
+            && collapsed === 'false' && reopened === 'true';
+        return [ok, JSON.stringify({ first, collapsed, reopened })];
+    });
+    await step('C16.1 the column is left of the canvas and its three headings are not covered', async () => {
+        const r = await page.evaluate((t: string) => {
+            const col = document.querySelector(`${t} .mlm-column`)?.getBoundingClientRect();
+            const flow = document.querySelector(`${t} .react-flow`)?.getBoundingClientRect();
+            const heads = [...document.querySelectorAll(`${t} .mlm-column .mlm-column__heading`)].map((h) => {
+                const b = h.getBoundingClientRect();
+                const top = document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2);
+                return { text: (h.textContent ?? '').trim(), onTop: !!top && h.contains(top) };
+            });
+            return { left: !!col && !!flow && col.right <= flow.left + 1, heads };
+        }, T);
+        return [tabCount === 1 && r.left && r.heads.length === 3 && r.heads.every((h) => h.onTop), JSON.stringify(r)];
+    });
+    await step('open2 on the MLM language metamodel opens nothing and logs a warning', async () => {
+        const langId = await page.evaluate(() => {
+            const w = window as any; const idl = w.store.getState().idlookup;
+            return (idl[w.LProject.getProject().id]?.metamodels ?? []).find((m: string) => idl[m]?._state?.mlm?.role === 'language') ?? null;
+        });
+        if (!langId) throw new Error('no language metamodel');
+        const before = await page.evaluate(TABS);
+        const warned = consoleWarnings.length;
+        await page.evaluate((id: string) => { const w = window as any; void w.DockManager.open2(w.LPointerTargetable.fromPointer(id)); }, langId);
+        await page.waitForTimeout(2000);
+        const after = await page.evaluate(TABS);
+        const warnings = consoleWarnings.slice(warned).filter((t) => /MLM language/.test(t));
+        return [after.length === before.length && !after.some((t) => t.type === 'metamodel') && warnings.length >= 1, JSON.stringify({ before, after, warnings })];
+    });
+}
+
+/** A two-level project (as Task 12's smoke): metamodel persons_mm { Person }, model persons opened in its tab. */
+async function twoLevel(page: Page): Promise<void> {
+    const pid = await createProject(page, `S3_TWO_${Date.now()}`);
+    if (!pid) throw new Error('two-level project not created');
+    await openProject(page, pid);
+    await page.evaluate(async () => { const w = window as any; const nb = await import('/src/pages/components/Navbar.tsx'); nb.createM2(w.LProject.getProject(), 'persons_mm'); });
+    await page.waitForFunction(() => (window as any).LProject.getProject().metamodels.find((m: any) => m.name === 'persons_mm')?.packages?.length === 1, undefined, { timeout: WAIT_MS });
+    await page.waitForTimeout(1500);
+    await page.evaluate(() => { (window as any).LProject.getProject().metamodels.find((m: any) => m.name === 'persons_mm').packages[0].addClass('Person'); });
+    await page.waitForTimeout(1500);
+    await page.evaluate(async () => { const w = window as any; const nb = await import('/src/pages/components/Navbar.tsx'); const p = w.LProject.getProject(); nb.createM1(p, p.metamodels.find((m: any) => m.name === 'persons_mm'), true, 'persons'); });
+    await page.waitForFunction(() => (window as any).LProject.getProject().models.some((m: any) => m.name === 'persons'), undefined, { timeout: WAIT_MS });
+    const ids = await page.evaluate(() => { const p = (window as any).LProject.getProject(); return { model: p.models.find((m: any) => m.name === 'persons').id as string, mm: p.metamodels.find((m: any) => m.name === 'persons_mm').id as string }; });
+    const A = '.dock-tabpane-active';
+    await page.locator(`${A} .editor-v2`).first().waitFor({ state: 'visible', timeout: WAIT_MS }).catch(() => undefined);
+    await page.waitForTimeout(2000);
+    const view = async () => ({ editor: await page.locator(`${A} .editor-v2`).count(), mlmTab: await page.locator('.mlm-tab').count(),
+        column: await page.locator('.mlm-column').count(), palette: await page.locator(`${A} .editor-v2-palette`).count() });
+    await step('FR-11.2 a two-level project opens in the ordinary model tab, no MLM tab or column (positive control: the MLM tab was seen)', async () => {
+        const v = await view();
+        return [mlmTabSeen && v.editor === 1 && v.mlmTab === 0 && v.column === 0 && v.palette >= 1, JSON.stringify({ mlmTabSeen, ...v })];
+    });
+    await page.evaluate((mm: string) => { (window as any).LPointerTargetable.fromPointer(mm).name = 'MLM language'; }, ids.mm);
+    await page.waitForFunction((mm: string) => (window as any).store.getState().idlookup[mm]?.name === 'MLM language', ids.mm, { timeout: WAIT_MS }).catch(() => undefined);
+    await page.evaluate((m: string) => { const w = window as any; w.DockManager.closeTab(m); }, ids.model);
+    await page.waitForTimeout(800);
+    await page.evaluate((m: string) => { const w = window as any; void w.DockManager.open2(w.LPointerTargetable.fromPointer(m)); }, ids.model);
+    await page.locator(`${A} .editor-v2`).first().waitFor({ state: 'visible', timeout: WAIT_MS }).catch(() => undefined);
+    await page.waitForTimeout(2000);
+    await step('Review Focus 5: its metamodel renamed "MLM language", the model still opens in the ordinary tab (positive control: the MLM tab was seen)', async () => {
+        const v = await view();
+        const name = await page.evaluate((mm: string) => (window as any).store.getState().idlookup[mm]?.name, ids.mm);
+        return [mlmTabSeen && name === 'MLM language' && v.editor === 1 && v.mlmTab === 0 && v.column === 0, JSON.stringify({ mlmTabSeen, name, ...v })];
+    });
+}
+
+async function q162(page: Page): Promise<void> {
+    const name = `BicycleCollab_${Date.now()}`;
+    const pid = await uiCreate(page, name, { mlm: true, type: 'Collaborative' }).catch((e: unknown) => { console.log(`INFO uiCreate: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}`); return null; });
+    await step('Q16.2 MLM with project type Collaborative: a collaborative MLM project, opened in the MLM tab', async () => {
+        const type = await page.evaluate((n: string) => (JSON.parse(localStorage.getItem('projects') || '[]') as Array<{ name?: string; type?: string }>).find((p) => p.name === n)?.type ?? null, name);
+        const tab = await page.locator('.dock-tabpane-active .mlm-tab').count();
+        return [!!pid && type === 'collaborative' && tab === 1, JSON.stringify({ pid, type, tab })];
+    });
+}
+
 async function main(): Promise<number> {
-    for (const part of [task15, q153]) {
+    for (const part of [task15, q153, task16, twoLevel, q162]) {
         const { browser, page } = await launch();
         try {
             await part(page);

@@ -115,6 +115,9 @@ async function buildViewpoint(project: LProject, classIds: ReadonlyMap<string, I
 export async function buildMlmLanguage(project: LProject, deepModelName: string): Promise<MlmBuild> {
     const pid = project.id as Id;
     const { metamodelId, classIds } = await buildMetamodel(project);
+    // createM2 opens the new metamodel in a tab (Navbar.tsx:90) before its marker exists; the language is not edited
+    // in a tab (architecture §3.2), and the MLM tab is the only editor tab after creation (Elias, Q15.2).
+    DockManager.closeTab(metamodelId);
     const before = new Set<string>(raw(pid)?.models ?? []);
     createM1(L(pid), L(metamodelId), false, deepModelName);
     const deepModelId = await waitUntil(() => (raw(pid)?.models ?? []).find((m: Id) => !before.has(m)) as Id | undefined, 'the deep model');
