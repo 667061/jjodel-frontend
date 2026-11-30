@@ -11,6 +11,7 @@ import { managerTabId } from './instanceManagerModel';
 // ViewpointEditorPanel files in src/components/panels/viewpoint-editor/ are
 // intentionally kept in the codebase (post-release cleanup).
 import { ConformanceIndicator } from '../../../model/conformance/ConformanceIndicator';
+import MlmTab from '../../mlm/MlmTab';
 import './tab-title.scss';
 
 // CSS-only approach: uses data attribute and ::before pseudo-element
@@ -33,6 +34,17 @@ class TabDataMaker {
             group: 'models',
             closable: true,
             content: <ModelTab modelid={model.id} metamodelid={(model.instanceof as any)?.id || model.instanceof} />
+        };
+    }
+
+    /** A deep model of an MLM project (thesis, architecture §6.1): the same id and title as `model()`, content the MLM tab. */
+    static mlmModel(model: DModel|LModel): TabData {
+        return {
+            id: model.id,
+            title: <div className="tab-title active-on-mouseenter" data-type="model">{model.name}<ConformanceIndicator modelId={model.id} /></div>,
+            group: 'models',
+            closable: true,
+            content: <MlmTab modelid={model.id} key={model.id} />
         };
     }
 

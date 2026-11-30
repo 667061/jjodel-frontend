@@ -12,6 +12,7 @@ import { JjtlDevelopmentEnv, ModelOption } from '../../jjtl/components';
 import { JjtlTransformation, TransformationAST } from '../../jjtl/types';
 import { MetamodelElement } from '../../jjtl/views/MetamodelTreeView';
 import type { ExecutionResult } from '../../jjtl/executor';
+import { isMlmLanguage, isMlmModel } from '../mlm/shell/mlmMarker';
 
 @RuntimeAccessible('DockManager')
 class DockManager {
@@ -150,7 +151,14 @@ class DockManager {
             console.warn('[DockManager] open2: metamodels are hidden in consumer mode', me?.id);
             return;
         }
-        const tab = (me.isMetamodel) ? TabDataMaker.metamodel(me) : TabDataMaker.model(me);
+        // Thesis MLM (architecture §6.1): the MLM language metamodel opens nothing, as consumer mode does for metamodels;
+        // a deep model opens in the MLM tab. Both are recognised by their marker only.
+        if (isMlmLanguage(store.getState(), me?.id)) {
+            console.warn('[DockManager] open2: the MLM language metamodel is not opened in an editor tab', me?.id);
+            return;
+        }
+        const tab = (me.isMetamodel) ? TabDataMaker.metamodel(me)
+            : isMlmModel(store.getState(), me.id) ? TabDataMaker.mlmModel(me) : TabDataMaker.model(me);
         await DockManager.open('models', tab);
         const editorType = me.isMetamodel ? 'metamodel' : 'model';
         // console.log('[OPEN2] about to dispatch', { editorType });
