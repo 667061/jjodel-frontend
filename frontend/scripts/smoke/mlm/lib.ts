@@ -30,14 +30,17 @@ export async function launch(): Promise<{ browser: Browser; page: Page }> {
 }
 
 /** Creates an offline project through the dashboard and returns its id, or null. Waits for the dashboard's
- *  New Project button and then for a project of that name in localStorage (condition waits, from the M0 run). */
+ *  New Project button and then for a project of that name in localStorage (condition waits, from the M0 run).
+ *  The name field is addressed by its id: once a project exists, the dashboard's search box is the first text
+ *  input on the page (thesis quality event #117). */
 export async function createProject(page: Page, name: string): Promise<string | null> {
     await page.goto(`${URL}/#/allProjects`, { waitUntil: 'domcontentloaded', timeout: 300000 });
     const newProject = page.locator('button', { hasText: 'New Project' }).first();
     await newProject.waitFor({ state: 'visible', timeout: 300000 });
     await newProject.click();
-    await page.waitForTimeout(1200);
-    await page.locator('input[type="text"]').first().fill(name);
+    const field = page.locator('#project-name');
+    await field.waitFor({ state: 'visible', timeout: WAIT_MS });
+    await field.fill(name);
     await page.locator('button', { hasText: /^Create/ }).last().click();
     await page.waitForFunction((n: string) => {
         const arr = JSON.parse(localStorage.getItem('projects') || '[]') as Array<{ name?: string }>;
