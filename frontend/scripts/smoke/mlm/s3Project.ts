@@ -10,11 +10,16 @@
  * A negative control (P12) runs the FR-1.1 predicate on an O0 with level 1 and must reject it.
  *
  * Task 16: dashboard -> New Project -> language "multi-level (MLM)", name "Bicycle" -> the page enters the project, the
- * language is built on that first open, and the deep model opens in the MLM tab (.mlm-tab with the canvas and the MLM
- * column, sections Levels, Selection, Problems), with O0 (FR-1.1); no palette (FR-11.1, tab part); no Duplicate
- * button, and copy then paste adds no node (§6.3); open2 on the MLM language metamodel opens nothing and warns; a
- * two-level project opens in the ordinary tab with no MLM tab or column (FR-11.2), also after its metamodel is
- * renamed "MLM language" (Review Focus 5). A negative control (P12) runs the "ordinary tab" predicate on an MLM tab.
+ * language is built on that first open (the localStorage flag of createMlmProject, cleared once the built project was
+ * saved), and the deep model opens in the MLM tab (.mlm-tab with the canvas and the MLM column left of it, sections
+ * Levels, Selection, Problems), with O0 (FR-1.1); no palette (FR-11.1, tab part); no Duplicate button, and copy then
+ * paste on a node proven selected adds no node (§6.3); open2 on the MLM language metamodel opens nothing and warns;
+ * openBeside opens the deep model in the MLM tab and refuses the language metamodel (run S3-M3, R.1); a first build
+ * that fails shows an error toast and keeps the flag, so the next open retries; an MLM project of type Collaborative
+ * opens in the MLM tab (run S3-M3, Q16.2); a two-level project opens in the ordinary tab with no MLM tab or column
+ * (FR-11.2), also after its metamodel is renamed "MLM language" (Review Focus 5). Controls (P12): a negative control
+ * runs the "ordinary tab" predicate on an MLM tab; a positive control shows that in the ordinary tab Duplicate is
+ * there and copy then paste adds a node, so the MLM tab's absence check has signal.
  *
  * Expected on the branch head: only PASS lines, `CONTROL ok ...`, `SUMMARY pass=<n> fail=0 controls_ok=<n> controls_broken=0`.
  *
@@ -142,6 +147,11 @@ async function task15(page: Page): Promise<void> {
 
 const TAB = '.dock-tabpane-active .mlm-tab';
 const DM = '/src/components/abstract/DockManager.tsx';
+/** The localStorage key of the build-on-open flag (languageBuilder.ts MLM_OPEN_ON_LOAD_KEY). */
+const FLAG = 'jjodel.mlm.openOnLoad';
+const MOD = process.platform === 'darwin' ? 'Meta' : 'Control';
+/** Set once the MLM tab was seen in this run: the positive control of the FR-11.2 absence checks (run S3-M3). */
+let mlmTabSeen = false;
 
 /** New Project through the dashboard dialog. The name field is addressed by id: once a project exists, the
  *  dashboard's search box is the first text input (lib.ts `createProject` fills the first one; probe 3 of Task 15).
@@ -200,14 +210,19 @@ async function task16Mlm(page: Page): Promise<string | null> {
     // The headings must be seen, not only be in the DOM: Jjodel's floating right panel covered a column on the right (choice C4).
     const seen = await page.evaluate((tab: string) => {
         const col = document.querySelector(`${tab} .mlm-column`);
-        if (!col) return [];
-        return [...col.querySelectorAll('summary')].map((s) => {
+        const flow = document.querySelector(`${tab} .react-flow`);
+        if (!col) return { left: false, heads: [] };
+        const left = !!flow && col.getBoundingClientRect().right <= flow.getBoundingClientRect().left + 1;
+        return { left, heads: [...col.querySelectorAll('summary')].map((s) => {
             const b = s.getBoundingClientRect();
             const top = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
             return { text: (s.textContent || '').trim(), visible: !!top && col.contains(top), coveredBy: top && !col.contains(top) ? String((top as HTMLElement).className).slice(0, 60) : null };
-        });
+        }) };
     }, TAB);
-    check('T16 the MLM column section headings are visible, not under another panel', seen.length === 3 && seen.every((h) => h.visible), JSON.stringify(seen));
+    check('T16 the MLM column is left of the canvas and its section headings are visible, not under another panel',
+        seen.left && seen.heads.length === 3 && seen.heads.every((h) => h.visible), JSON.stringify(seen));
+    const flagLeft = await page.evaluate((k: string) => localStorage.getItem(k), FLAG);
+    check('T16 the build-on-open flag is cleared once the built project was saved', tabUp && flagLeft === null, JSON.stringify({ flagLeft }));
     check('T16 FR-11.1 (tab part) no palette of linguistic metaclasses in the MLM tab', t.mlmTab === 1 && t.palette === 0, JSON.stringify(t));
     check('T16 Duplicate off: no Duplicate button in the MLM tab toolbar', t.mlmTab === 1 && t.canvas === 1 && t.duplicate === 0, JSON.stringify(t));
     // Copy and paste on a selected node adds no node and no object.
@@ -227,17 +242,104 @@ async function task16Mlm(page: Page): Promise<string | null> {
         if (!box) throw new Error('no node on the MLM canvas');
         await page.mouse.click(box.x + box.width / 2, box.y + box.height - 6);
         await page.waitForTimeout(400);
-        const mod = process.platform === 'darwin' ? 'Meta' : 'Control';
-        await page.keyboard.press(`${mod}+c`);
+        // Proof that the keys act on a selection (CLAUDE.md §5: an absence needs proof that the search ran; run S3-M3).
+        const selected = await page.locator(`${TAB} .react-flow__node.selected`).count();
+        await page.keyboard.press(`${MOD}+c`);
         await page.waitForTimeout(400);
-        await page.keyboard.press(`${mod}+v`);
+        await page.keyboard.press(`${MOD}+v`);
         await page.waitForTimeout(2500);
         const after = await counts();
-        copyOk = t.mlmTab === 1 && before.nodes >= 1 && after.nodes === before.nodes && after.objects === before.objects;
-        detail = JSON.stringify({ before, after });
+        copyOk = t.mlmTab === 1 && selected === 1 && before.nodes >= 1 && after.nodes === before.nodes && after.objects === before.objects;
+        detail = JSON.stringify({ selected, before, after });
     } catch (e) { detail = e instanceof Error ? e.message.split('\n')[0] : String(e); }
-    check('T16 Duplicate off: Ctrl/Cmd+C then Ctrl/Cmd+V on a selected node adds no node', copyOk, detail);
+    check('T16 Duplicate off: Ctrl/Cmd+C then Ctrl/Cmd+V on a node proven selected adds no node', copyOk, detail);
+    if (t.mlmTab === 1) mlmTabSeen = true;
     return pid;
+}
+
+/** Run S3-M3, R.1: DockManager.openBeside, the second route that opens a model tab, opens the deep model in the MLM
+ *  tab and refuses the MLM language metamodel, as open2 does. */
+async function task16Beside(page: Page): Promise<void> {
+    const r = await page.evaluate(async (dm: string) => {
+        const w = window as any;
+        const idl = w.store.getState().idlookup;
+        const pr = idl[w.LProject.getProject().id];
+        const deep = (pr?.models ?? []).find((m: string) => idl[m]?._state?.mlm?.role === 'deepModel');
+        const lang = (pr?.metamodels ?? []).find((m: string) => idl[m]?._state?.mlm?.role === 'language');
+        if (!deep || !lang) return { ok: false, why: 'no deep model or language' };
+        const D = w.defaultContext?.DockManager ?? (await import(dm)).default;
+        if (!D.dock) return { ok: false, why: 'DockManager without a dock' };
+        const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
+        const tabs = () => [...document.querySelectorAll('.dock-tab .tab-title[data-type]')].map((e) => (e as HTMLElement).dataset.type ?? '');
+        D.closeTab(deep);
+        await sleep(800);
+        const closed = document.querySelectorAll('.mlm-tab').length;
+        const deepOk = D.openBeside('project_summary', deep, 0.6);
+        for (let i = 0; i < 150 && document.querySelectorAll('.mlm-tab').length === 0; i++) await sleep(100);
+        await sleep(1500);
+        const mlmTabs = document.querySelectorAll('.mlm-tab').length;
+        const langOk = D.openBeside('project_summary', lang, 0.6);
+        await sleep(1500);
+        return { ok: true, closed, deepOk, mlmTabs, langOk, tabs: tabs() };
+    }, DM).catch((e: unknown) => ({ ok: false, why: String(e) }));
+    const x = r as any;
+    check('T16 R.1 openBeside: the deep model opens beside in the MLM tab; the MLM language metamodel is refused',
+        x.ok && x.closed === 0 && x.deepOk === true && x.mlmTabs === 1 && x.langOk === false && !x.tabs.includes('metamodel'), JSON.stringify(r));
+}
+
+/** A first-open build that fails halfway (the first primitive type lookup of the builder throws, in this browser
+ *  context only; injection from run S3-M3, Q15.3) shows an error toast and keeps the flag, so the next open retries. */
+async function task16BuildFails(page: Page): Promise<void> {
+    await page.context().addInitScript(() => {
+        let v: any;
+        Object.defineProperty(window, 'Selectors', {
+            configurable: true,
+            get: () => v,
+            set: (x: any) => {
+                v = x;
+                const orig = x.getPrimitiveType;
+                x.getPrimitiveType = function (...a: unknown[]) {
+                    if (/languageBuilder/.test(new Error().stack ?? '')) throw new Error('test: primitive types unavailable');
+                    return orig.apply(this, a);
+                };
+            },
+        });
+    });
+    const name = `S3_FAIL_${Date.now()}`;
+    const ok = await newProjectThroughDialog(page, name, true);
+    // The id is read from the URL, not with an evaluate: the page reloads right after the hash changes.
+    const pid = ok && await waitUntil(page, () => /#\/project\?id=/.test(location.hash), undefined, 30000)
+        ? new URLSearchParams(page.url().split('#')[1]?.split('?')[1] ?? '').get('id') : null;
+    const loaded = !!pid && await waitProjectLoaded(page, pid);
+    const toasted = loaded && await waitUntil(page, () => /could not be built/.test(document.querySelector('.jj-toast--error')?.textContent ?? ''), undefined, WAIT_MS);
+    const toast = await page.locator('.jj-toast--error').allTextContents();
+    const flag = await page.evaluate((k: string) => localStorage.getItem(k), FLAG);
+    const kept = !!pid && !!flag && (JSON.parse(flag) as { projectId?: string }).projectId === pid;
+    const mlmTab = await page.locator('.mlm-tab').count();
+    check('T16 a first build that fails shows an error toast, opens no MLM tab, and keeps the flag for a retry',
+        toasted && kept && mlmTab === 0, JSON.stringify({ dialog: ok, pid, loaded, toast, flag, mlmTab }));
+}
+
+/** Run S3-M3, Q16.2: an MLM project of project type Collaborative is created collaborative and opens in the MLM tab. */
+async function task16Collaborative(page: Page): Promise<void> {
+    const name = `S3_COLLAB_${Date.now()}`;
+    await dashboard(page);
+    await page.locator('button', { hasText: 'New Project' }).first().click();
+    const field = page.locator('#project-name');
+    const ok = await field.waitFor({ state: 'visible', timeout: 10000 }).then(() => true, () => false);
+    if (ok) {
+        await field.fill(name);
+        await page.locator('.dialog-content label', { hasText: 'multi-level (MLM)' }).first().click({ timeout: 5000 });
+        await page.locator('.dialog-content label', { hasText: 'Collaborative' }).first().click({ timeout: 5000 });
+        await page.locator('.dialog-content button', { hasText: /^\s*Create/ }).last().click();
+    }
+    const pid = ok && await waitUntil(page, () => /#\/project\?id=/.test(location.hash), undefined, 30000)
+        ? await page.evaluate(() => new URLSearchParams(location.hash.split('?')[1] ?? '').get('id')) : null;
+    const loaded = !!pid && await waitProjectLoaded(page, pid);
+    const tabUp = loaded && await waitUntil(page, (sel: string) => document.querySelectorAll(`${sel} .react-flow__node`).length >= 1, TAB, WAIT_MS);
+    const type = await page.evaluate((n: string) => (JSON.parse(localStorage.getItem('projects') || '[]') as Array<{ name?: string; type?: string }>).find((p) => p.name === n)?.type ?? null, name);
+    check('T16 Q16.2 an MLM project of type Collaborative is collaborative and opens in the MLM tab',
+        tabUp && type === 'collaborative', JSON.stringify({ dialog: ok, pid, loaded, tabUp, type }));
 }
 
 /** Review finding 1: a second MLM project with a name that is already taken (Jjodel renames the project, e.g.
@@ -332,9 +434,35 @@ async function task16TwoLevel(page: Page): Promise<void> {
     await page.waitForTimeout(1500);
     const t = await activeTab(page);
     const ordinary = (x: typeof t) => x.editor === 1 && x.mlmTab === 0 && x.column === 0 && /s3_m/.test(x.title);
-    check('T16 FR-11.2 a two-level project opens in the ordinary model tab, with no MLM tab or column', ordinary(t), JSON.stringify(t));
+    check('T16 FR-11.2 a two-level project opens in the ordinary model tab, with no MLM tab or column (the MLM tab was seen earlier in this run)',
+        mlmTabSeen && ordinary(t), JSON.stringify({ mlmTabSeen, ...t }));
     // Negative control (P12): the predicate must reject the state of an MLM tab.
     control('negative control (P12): "ordinary tab" accepts a tab with .mlm-tab and an MLM column', ordinary({ ...t, mlmTab: 1, column: 1 }));
+    // Positive control for the §6.3 absence check of the MLM tab (run S3-M3): in the ordinary tab, Duplicate is shown
+    // and Ctrl/Cmd+C then V on a selected node adds a canvas node. The control is broken when either does not hold.
+    {
+        const A = '.dock-tabpane-active';
+        const made = await page.evaluate(async (a: string[]) => {
+            const mod = await import(a[1]);
+            return mod.createInstance(a[0], 'Thing', null, null, { name: 'alice' }) as { ok: boolean };
+        }, [tl.modelId, '/src/components/editor-v2/hooks/createAdapter.ts']).catch(() => ({ ok: false }));
+        await page.locator(`${A} .react-flow__node`, { hasText: 'alice' }).first().waitFor({ state: 'visible', timeout: WAIT_MS }).catch(() => undefined);
+        await page.waitForTimeout(1500);
+        const nodes = () => page.locator(`${A} .react-flow__node`).count();
+        const dup = await page.locator(`${A} button[title="Duplicate selected"]`).count();
+        const before = await nodes();
+        const box = await page.locator(`${A} .react-flow__node`, { hasText: 'alice' }).first().boundingBox().catch(() => null);
+        if (box) await page.mouse.click(box.x + box.width / 2, box.y + box.height - 6);
+        await page.waitForTimeout(400);
+        const selected = await page.locator(`${A} .react-flow__node.selected`).count();
+        await page.keyboard.press(`${MOD}+c`);
+        await page.waitForTimeout(400);
+        await page.keyboard.press(`${MOD}+v`);
+        await page.waitForTimeout(2500);
+        const after = await nodes();
+        control('positive control: in the ordinary tab, Duplicate is missing or Ctrl/Cmd+C then V adds no node',
+            !(made.ok && dup === 1 && selected === 1 && after === before + 1), JSON.stringify({ made: made.ok, dup, selected, before, after }));
+    }
     // Review Focus 5: rename the two-level metamodel "MLM language", close and reopen the model.
     const reopened = await page.evaluate(async (a: string[]) => {
         const w = window as any;
@@ -351,8 +479,8 @@ async function task16TwoLevel(page: Page): Promise<void> {
     await waitUntil(page, () => document.querySelectorAll('.dock-tabpane-active .editor-v2').length === 1, undefined, 30000);
     await page.waitForTimeout(1500);
     const t2 = await activeTab(page);
-    check('T16 Review Focus 5 a two-level metamodel renamed "MLM language" still opens its model in the ordinary tab',
-        reopened === 'MLM language' && ordinary(t2), JSON.stringify({ reopened, tab: t2 }));
+    check('T16 Review Focus 5 a two-level metamodel renamed "MLM language" still opens its model in the ordinary tab (the MLM tab was seen earlier in this run)',
+        mlmTabSeen && reopened === 'MLM language' && ordinary(t2), JSON.stringify({ mlmTabSeen, reopened, tab: t2 }));
 }
 
 async function main(): Promise<number> {
@@ -362,15 +490,30 @@ async function main(): Promise<number> {
     try {
         await task15(page);
         const pid = await task16Mlm(page);
-        if (pid) await task16Language(page, warnings);
-        else check('T16 open2 on the MLM language metamodel opens nothing and logs a warning', false, 'no MLM project');
+        if (pid) {
+            await task16Language(page, warnings);
+            await task16Beside(page);
+        } else {
+            check('T16 open2 on the MLM language metamodel opens nothing and logs a warning', false, 'no MLM project');
+            check('T16 R.1 openBeside: the deep model opens beside in the MLM tab; the MLM language metamodel is refused', false, 'no MLM project');
+        }
         await task16SameName(page);
         await task16Interrupted(page);
+        await task16Collaborative(page);
         await task16TwoLevel(page);
     } catch (e) {
         check('s3Project ran to the end', false, e instanceof Error ? e.stack ?? e.message : String(e));
     } finally {
         await browser.close();
+    }
+    // The failure injection patches Selectors for its whole browser context, so it runs in a context of its own.
+    const second = await launch();
+    try {
+        await task16BuildFails(second.page);
+    } catch (e) {
+        check('s3Project build-failure part ran to the end', false, e instanceof Error ? e.stack ?? e.message : String(e));
+    } finally {
+        await second.browser.close();
     }
     return summary();
 }
