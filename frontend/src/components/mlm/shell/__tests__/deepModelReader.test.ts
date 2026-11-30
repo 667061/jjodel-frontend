@@ -159,6 +159,11 @@ describe('readDeepModel (reader contract, architecture §4.1)', () => {
         expect(m.elements.get('Room')!.pot.start).toBe(1);
     });
 
+    it('QR.1: only plain integer text reads as a number; "1.5" and " 1 " read as empty', () => {
+        const m = read({ tweak: (b) => { b.slot('Room', 'start').values = ['1.5']; b.slot('Room', 'end').values = [' 1 ']; b.slot('Room', 'depth').values = ['-1']; } });
+        expect(m.elements.get('Room')!.pot).toEqual({ start: null, end: null, depth: -1 });
+    });
+
     it('Q14.3: an empty name slot reads as "", not the Jjodel object name', () => {
         const m = read({ tweak: (b) => { b.slot('Room', 'name').values = []; b.idl.Room.name = 'Room'; } });
         expect(m.elements.get('Room')!.name).toBe('');

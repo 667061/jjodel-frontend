@@ -3,7 +3,8 @@
  * Reads raw D-records from `state.idlookup` (object -> features -> DValue.values; a slot's name is the name of the
  * DAttribute/DReference its DValue.instanceof points at; an object's MLM class is the name of its DObject.instanceof
  * class). Imports from `joiner` with `import type` only, so it runs in node Vitest. It never writes.
- * Lexical forms (Elias, 2026-11-30): an int slot holding the text "1" reads as 1 (Q14.1); a boolean slot holding the
+ * Lexical forms (Elias, 2026-11-30): an int slot holding the text "1" reads as 1 (Q14.1), other text such as "1.5" or
+ * " 1 " as null (QR.1); a boolean slot holding the
  * text "true"/"false" reads as a boolean (Q14.4); an empty name slot reads as "" (Q14.3).
  */
 import type { DState } from '../../../joiner';
@@ -76,7 +77,7 @@ const first = (vals: unknown[] | undefined): unknown => (vals && vals.length > 0
 function intOf(vals: unknown[] | undefined): number | null {
     const v = first(vals);
     if (typeof v === 'number') return Number.isFinite(v) ? v : null;
-    if (typeof v === 'string' && v.trim() !== '') { const n = Number(v); return Number.isFinite(n) ? n : null; }
+    if (typeof v === 'string' && /^-?\d+$/.test(v)) return Number(v);   // plain integer text only (Elias, QR.1)
     return null;
 }
 
