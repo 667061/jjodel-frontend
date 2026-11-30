@@ -15,6 +15,7 @@ import {ProjectsApi} from "../api/persistance";
 import { LatestUpdates } from './components/LatestUpdates';
 import { CreateProjectDialog, ProjectFormData } from '../components/CreateProjectDialog/CreateProjectDialog';
 import { JjodelEvents } from '../events/registry';
+import { createMlmProject } from '../components/mlm/shell/languageBuilder';
 
 function AllProjectsComponent(props: AllProps): JSX.Element {
     const {projects} = props;
@@ -35,7 +36,9 @@ function AllProjectsComponent(props: AllProps): JSX.Element {
         try {
             setShowCreateDialog(false);
             const existingProjects = projects?.length > 0 ? projects : undefined;
-            await ProjectsApi.create(formData.type, formData.name, [], [], existingProjects);
+            // Thesis MLM (architecture §3.2): an MLM project is created, built on its first open, and opened.
+            if (formData.language === 'mlm') await createMlmProject(formData);
+            else await ProjectsApi.create(formData.type, formData.name, [], [], existingProjects);
         } catch (error) {
             console.error('Error creating project:', error);
             throw error;

@@ -5,6 +5,8 @@ import {LModel, LProject, RuntimeAccessible, SetRootFieldAction, U, store} from 
 import TabDataMaker from "./tabs/TabDataMaker";
 import { managerTabId } from "./tabs/instanceManagerModel";
 import { isConsumerMode } from '../environment/consumerMode';
+import { isMlmLanguage, isMlmModel } from '../mlm/shell/mlmMarker';
+import { installMlmAutoOpen } from '../mlm/shell/languageBuilder';
 import { besideAction, splitSizes, type BesidePanel } from '../scripts/refactoringBeside';
 import {DocumentationTab} from "./tabs/DocumentationTab";
 import React from 'react';
@@ -150,7 +152,14 @@ class DockManager {
             console.warn('[DockManager] open2: metamodels are hidden in consumer mode', me?.id);
             return;
         }
-        const tab = (me.isMetamodel) ? TabDataMaker.metamodel(me) : TabDataMaker.model(me);
+        // Thesis MLM extension (architecture §2.2, §6.1): the MLM language metamodel opens nothing, as metamodels in
+        // consumer mode; a deep model opens in the MLM tab. Both are recognised by their _state.mlm marker only.
+        if (me?.isMetamodel && isMlmLanguage(store.getState(), me.id)) {
+            console.warn('[DockManager] open2: the MLM language metamodel is not opened in an editor', me?.id);
+            return;
+        }
+        const tab = (me.isMetamodel) ? TabDataMaker.metamodel(me)
+            : isMlmModel(store.getState(), me.id) ? TabDataMaker.mlmModel(me) : TabDataMaker.model(me);
         await DockManager.open('models', tab);
         const editorType = me.isMetamodel ? 'metamodel' : 'model';
         // console.log('[OPEN2] about to dispatch', { editorType });
@@ -207,6 +216,8 @@ class DockManager {
         const model = (store.getState() as any).idlookup?.[modelId];
         if (model?.className !== 'DModel') return false;
         if (isConsumerMode() && model.isMetamodel) return false;
+        // Thesis MLM, as in open2: the MLM language metamodel opens nothing; a deep model opens in the MLM tab (fresh()).
+        if (isMlmLanguage(store.getState(), modelId)) return false;
         try {
             const layout = dock.getLayout();
             if (layout?.dockbox?.mode !== 'horizontal' || layout.maxbox?.children?.length) return false;
@@ -220,7 +231,8 @@ class DockManager {
             const target = children.find(c => c.id === action.panelId);
             if (!target || !('tabs' in target)) return false;
             const open = () => dock.find(modelId) as TabData | undefined;
-            const fresh = () => (model.isMetamodel ? TabDataMaker.metamodel(model) : TabDataMaker.model(model));
+            const fresh = () => (model.isMetamodel ? TabDataMaker.metamodel(model)
+                : isMlmModel(store.getState(), modelId) ? TabDataMaker.mlmModel(model) : TabDataMaker.model(model));
             switch (action.kind) {
                 case 'activate': dock.updateTab(modelId, null as any, true); return true;
                 case 'move-into': dock.dockMove(open() as TabData, target, 'middle'); return true;
@@ -552,5 +564,8 @@ class DockManager {
     }
 
 }
+
+// Thesis MLM extension (run S3-M0, choices C2/C3): build a new MLM project's language on its first open, then open its deep model.
+installMlmAutoOpen((m) => DockManager.open2(m));
 
 export default DockManager;
