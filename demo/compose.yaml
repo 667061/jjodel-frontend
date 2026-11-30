@@ -1,0 +1,13 @@
+# Jjodel frontend with the thesis MLM extension, for a local demo in offline mode.
+# From the repository root:  docker compose -f demo/compose.yaml up -d --build
+# Then open http://localhost:8080 and click "Offline mode". Details: demo/README.md.
+name: jjodel-mlm-demo
+
+services:
+  frontend:
+    build:
+      context: ..
+      dockerfile: demo/Dockerfile
+    image: jjodel-mlm-demo:local
+    ports: ["127.0.0.1:${DEMO_PORT:-8080}:80"]
+    restart: unless-stopped
