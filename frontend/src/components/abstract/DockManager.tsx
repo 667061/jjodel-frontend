@@ -215,6 +215,8 @@ class DockManager {
         const model = (store.getState() as any).idlookup?.[modelId];
         if (model?.className !== 'DModel') return false;
         if (isConsumerMode() && model.isMetamodel) return false;
+        // Thesis MLM, as in open2: the MLM language metamodel opens nothing; a deep model opens in the MLM tab (fresh()).
+        if (isMlmLanguage(store.getState(), modelId)) return false;
         try {
             const layout = dock.getLayout();
             if (layout?.dockbox?.mode !== 'horizontal' || layout.maxbox?.children?.length) return false;
@@ -228,7 +230,8 @@ class DockManager {
             const target = children.find(c => c.id === action.panelId);
             if (!target || !('tabs' in target)) return false;
             const open = () => dock.find(modelId) as TabData | undefined;
-            const fresh = () => (model.isMetamodel ? TabDataMaker.metamodel(model) : TabDataMaker.model(model));
+            const fresh = () => (model.isMetamodel ? TabDataMaker.metamodel(model)
+                : isMlmModel(store.getState(), modelId) ? TabDataMaker.mlmModel(model) : TabDataMaker.model(model));
             switch (action.kind) {
                 case 'activate': dock.updateTab(modelId, null as any, true); return true;
                 case 'move-into': dock.dockMove(open() as TabData, target, 'middle'); return true;

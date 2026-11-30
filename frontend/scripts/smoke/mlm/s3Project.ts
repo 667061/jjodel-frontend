@@ -1,8 +1,8 @@
 /**
  * s3Project.ts -- the MLM project kind (thesis plan Tasks 15 and 16, slice S3), in the browser.
  *
- * Task 15: `createMlmProject({ name: 'Bicycle', ... })` called in the page on the dashboard. It builds the MLM language
- * and the deep model in the dashboard store, saves, and opens the project (Elias, C15.2 (ii)). Then:
+ * Task 15: `createMlmProject({ name: 'Bicycle', ... })` called in the page on the dashboard. It records the pendingBuild
+ * marker and opens the project; the first open builds the MLM language and the deep model (Elias, C15.2-C15.4). Then:
  *   - one metamodel whose classes equal LANGUAGE_CLASSES, marker role `language`;
  *   - one deep model `Bicycle` typed by it, marker role `deepModel`;
  *   - FR-1.1: exactly one root object O0 of class Model, level 0, no types, potency slots empty;
@@ -55,8 +55,9 @@ async function createMlm(page: Page, form: typeof FORM, manualBuild = true): Pro
     if (!pid) return null;
     await page.waitForFunction((id: string) => (window as any).LProject?.getProject?.()?.id === id, pid, { timeout: WAIT_MS });
     await page.addStyleTag({ content: '.notification-widget, .notification-content, .donation-banner { pointer-events: none !important; display: none !important; }' }).catch(() => {});
-    // The first open builds the project (pendingBuild). Before the builder is imported at startup (Task 16), the
-    // build is started here by hand; buildPendingProject does nothing when the listener already runs it.
+    // The first open builds the project (pendingBuild), started by the listener of languageBuilder.ts. The call here
+    // also covers a tree where that module is not imported at startup; buildPendingProject does nothing when the
+    // listener already runs it. The Task 16 checks (uiCreate) rely on the listener alone.
     if (manualBuild) await page.evaluate(async (b: string) => { const m = await import(b); await m.buildPendingProject(); }, BUILDER).catch(() => undefined);
     await page.waitForFunction((id: string) => {
         const idl = (window as any).store.getState().idlookup;
@@ -235,12 +236,14 @@ async function task16(page: Page): Promise<void> {
         if (!box) throw new Error('no O0 node');
         await page.mouse.click(box.x + box.width / 2, box.y + box.height - 6);
         await page.waitForTimeout(400);
+        // Proof that the keys acted on a selection (CLAUDE.md §5: an absence needs proof that the search ran).
+        const selected = await page.locator(`${T} .react-flow__node.selected`).count();
         await page.keyboard.press(`${MOD}+c`);
         await page.waitForTimeout(400);
         await page.keyboard.press(`${MOD}+v`);
         await page.waitForTimeout(2000);
         const after = { objs: await objs(), nodes: await nodes() };
-        return [tabCount === 1 && dup === 0 && before.objs === 1 && after.objs === 1 && after.nodes === before.nodes, JSON.stringify({ dup, before, after })];
+        return [tabCount === 1 && dup === 0 && selected === 1 && before.objs === 1 && after.objs === 1 && after.nodes === before.nodes, JSON.stringify({ dup, selected, before, after })];
     });
     await step('FR-11 MLM column: Levels, Selection, Problems, expanded (Q16.1) and collapsible', async () => {
         const read = () => page.evaluate((t: string) => [...document.querySelectorAll(`${t} .mlm-column .mlm-column__heading`)]
@@ -282,6 +285,26 @@ async function task16(page: Page): Promise<void> {
         const warnings = consoleWarnings.slice(warned).filter((t) => /MLM language/.test(t));
         return [after.length === before.length && !after.some((t) => t.type === 'metamodel') && warnings.length >= 1, JSON.stringify({ before, after, warnings })];
     });
+    await step('R.1 openBeside: the deep model opens beside in the MLM tab; the MLM language metamodel is refused', async () => {
+        const ids = await page.evaluate(() => {
+            const w = window as any; const idl = w.store.getState().idlookup; const pr = idl[w.LProject.getProject().id];
+            return { deep: (pr?.models ?? []).find((m: string) => idl[m]?._state?.mlm?.role === 'deepModel') ?? null,
+                lang: (pr?.metamodels ?? []).find((m: string) => idl[m]?._state?.mlm?.role === 'language') ?? null };
+        });
+        if (!ids.deep || !ids.lang) throw new Error('no deep model or language');
+        await page.evaluate((id: string) => (window as any).DockManager.closeTab(id), ids.deep);
+        await page.waitForTimeout(800);
+        const closed = await page.locator('.mlm-tab').count();
+        const deepOk = await page.evaluate((id: string) => (window as any).DockManager.openBeside('project_summary', id, 0.6), ids.deep);
+        await page.locator('.mlm-tab').first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => undefined);
+        await page.waitForTimeout(1500);
+        const mlmTabs = await page.locator('.mlm-tab').count();
+        const langOk = await page.evaluate((id: string) => (window as any).DockManager.openBeside('project_summary', id, 0.6), ids.lang);
+        await page.waitForTimeout(1500);
+        const tabs = await page.evaluate(TABS);
+        return [closed === 0 && deepOk === true && mlmTabs === 1 && langOk === false && !tabs.some((t) => t.type === 'metamodel'),
+            JSON.stringify({ closed, deepOk, mlmTabs, langOk, tabs })];
+    });
 }
 
 /** A two-level project (as Task 12's smoke): metamodel persons_mm { Person }, model persons opened in its tab. */
@@ -306,6 +329,31 @@ async function twoLevel(page: Page): Promise<void> {
         const v = await view();
         return [mlmTabSeen && v.editor === 1 && v.mlmTab === 0 && v.column === 0 && v.palette >= 1, JSON.stringify({ mlmTabSeen, ...v })];
     });
+    // Positive control for the §6.3 absence check of the MLM tab: in the ordinary tab, Duplicate is shown and
+    // Ctrl/Cmd+C then V on a selected node adds a canvas node. The control is broken when either does not hold.
+    {
+        const made = await page.evaluate(async (mid: string) => {
+            const mod = await import('/src/components/editor-v2/hooks/createAdapter.ts');
+            return mod.createInstance(mid, 'Person', null, null, { name: 'alice' }) as { ok: boolean };
+        }, ids.model);
+        await page.locator(`${A} .react-flow__node`, { hasText: 'alice' }).first().waitFor({ state: 'visible', timeout: WAIT_MS }).catch(() => undefined);
+        await page.waitForTimeout(1500);
+        // Paste adds canvas nodes (EditorV2.tsx:3019, setNodes), so the canvas node count is what it changes.
+        const objs = () => page.locator(`${A} .react-flow__node`).count();
+        const dup = await page.locator(`${A} button[title="Duplicate selected"]`).count();
+        const before = await objs();
+        const box = await page.locator(`${A} .react-flow__node`, { hasText: 'alice' }).first().boundingBox();
+        if (box) await page.mouse.click(box.x + box.width / 2, box.y + box.height - 6);
+        await page.waitForTimeout(400);
+        const selected = await page.locator(`${A} .react-flow__node.selected`).count();
+        await page.keyboard.press(`${MOD}+c`);
+        await page.waitForTimeout(400);
+        await page.keyboard.press(`${MOD}+v`);
+        await page.waitForTimeout(2500);
+        const after = await objs();
+        control('positive control: in the ordinary tab, Duplicate is missing or Ctrl/Cmd+C then V adds no node',
+            !(made.ok && dup === 1 && selected === 1 && after === before + 1), JSON.stringify({ made: made.ok, dup, selected, before, after }));
+    }
     await page.evaluate((mm: string) => { (window as any).LPointerTargetable.fromPointer(mm).name = 'MLM language'; }, ids.mm);
     await page.waitForFunction((mm: string) => (window as any).store.getState().idlookup[mm]?.name === 'MLM language', ids.mm, { timeout: WAIT_MS }).catch(() => undefined);
     await page.evaluate((m: string) => { const w = window as any; w.DockManager.closeTab(m); }, ids.model);
