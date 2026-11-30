@@ -8,7 +8,7 @@
 import React from 'react';
 import { connect } from 'react-redux';
 import { Constructors, DGraph, DPointerTargetable, LGraph, LModel } from '../../joiner';
-import type { DState, Pointer } from '../../joiner';
+import type { DModel, DState, Pointer } from '../../joiner';
 import ContextMenu from '../contextMenu/ContextMenu';
 import { EditorV2 } from '../editor-v2/EditorV2';
 import { ActiveEditorProvider } from '../editor-v2/ActiveEditorContext';
@@ -21,7 +21,7 @@ import { MlmColumn } from './MlmColumn';
  *  gets the same object on every render. */
 const MLM_TAB_HOOKS: EditorV2HostHooks = { hidePalette: true, disableDuplicate: true };
 
-interface OwnProps { modelid: Pointer }
+interface OwnProps { modelid: Pointer<DModel, 1, 1, LModel> }
 interface StateProps { model?: LModel; graph?: LGraph }
 type AllProps = OwnProps & StateProps;
 

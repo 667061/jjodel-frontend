@@ -37,14 +37,14 @@ class TabDataMaker {
         };
     }
 
-    /** Thesis MLM extension (architecture §2.2, §6.1): a deep model opens in the MLM tab; otherwise as `model()`. */
+    /** A deep model of an MLM project (thesis, architecture §6.1): the same id and title as `model()`, content the MLM tab. */
     static mlmModel(model: DModel|LModel): TabData {
         return {
             id: model.id,
             title: <div className="tab-title active-on-mouseenter" data-type="model">{model.name}<ConformanceIndicator modelId={model.id} /></div>,
             group: 'models',
             closable: true,
-            content: <MlmTab modelid={model.id} />
+            content: <MlmTab modelid={model.id} key={model.id} />
         };
     }
 

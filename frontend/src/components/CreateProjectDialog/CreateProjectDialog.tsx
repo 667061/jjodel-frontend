@@ -13,7 +13,7 @@ export interface ProjectFormData {
   name: string;
   description: string;
   type: 'private' | 'public' | 'collaborative';
-  /** Thesis MLM extension (architecture §2.2): 'mlm' creates a multi-level project; absent means two-level. */
+  /** Thesis MLM (architecture §2.2): 'mlm' creates a multi-level project; absent = two-level, as before. */
   language?: 'mlm';
 }
 
@@ -147,7 +147,7 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
               />
             </div>
 
-            {/* Language (thesis MLM extension, architecture §2.2): two-level by default */}
+            {/* Language (thesis MLM): two-level is the default */}
             <div className="form-group">
               <label>Language</label>
               <div className="radio-group">
@@ -161,8 +161,10 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
                     disabled={isSubmitting}
                   />
                   <div className="radio-card-content">
+                    <i className="bi bi-diagram-2" aria-hidden="true" />
                     <div className="radio-card-text">
                       <span className="radio-card-title">two-level</span>
+                      <span className="radio-card-desc">Metamodels and models</span>
                     </div>
                   </div>
                 </label>
@@ -177,8 +179,10 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({
                     disabled={isSubmitting}
                   />
                   <div className="radio-card-content">
+                    <i className="bi bi-layers" aria-hidden="true" />
                     <div className="radio-card-text">
                       <span className="radio-card-title">multi-level (MLM)</span>
+                      <span className="radio-card-desc">One deep model with levels and potency</span>
                     </div>
                   </div>
                 </label>

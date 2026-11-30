@@ -7,14 +7,14 @@
 import React from 'react';
 import type { Id } from '../../model/mlm/types';
 
-export const MLM_COLUMN_SECTIONS: readonly string[] = ['Levels', 'Selection', 'Problems'];
+export const MLM_COLUMN_SECTIONS = ['Levels', 'Selection', 'Problems'] as const;
 
 export interface MlmColumnProps { modelid: Id }
 
 export function MlmColumn({ modelid }: MlmColumnProps): JSX.Element {
     return (
         <aside className="mlm-column" data-modelid={modelid}
-            style={{ width: 280, flex: '0 0 280px', overflowY: 'auto', borderRight: '1px solid #d0d7de', padding: 8, boxSizing: 'border-box' }}>
+            style={{ width: 280, flex: '0 0 280px', height: '100%', overflowY: 'auto', borderRight: '1px solid #d0d7de', background: '#ffffff', padding: 8, boxSizing: 'border-box' }}>
             {MLM_COLUMN_SECTIONS.map((title) => (
                 <details key={title} className="mlm-column__section" open style={{ marginBottom: 8 }}>
                     <summary style={{ fontWeight: 600, cursor: 'pointer' }}>{title}</summary>

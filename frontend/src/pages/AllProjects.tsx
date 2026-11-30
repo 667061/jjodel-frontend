@@ -36,6 +36,7 @@ function AllProjectsComponent(props: AllProps): JSX.Element {
         try {
             setShowCreateDialog(false);
             const existingProjects = projects?.length > 0 ? projects : undefined;
+            // Thesis MLM (architecture §3.2): an MLM project is created, built on its first open, and opened.
             if (formData.language === 'mlm') await createMlmProject(formData);
             else await ProjectsApi.create(formData.type, formData.name, [], [], existingProjects);
         } catch (error) {
