@@ -1,5 +1,5 @@
 /**
- * s5Instantiate.ts -- slice S5 E2E (thesis plan Task 17): the MLM executor in the browser.
+ * s5Instantiate.ts -- slice S5 E2E (thesis plan Tasks 17 and 18): the MLM executor and edits in the browser.
  * Requirements: thesis/runs/S5-M2/01-requirements.md statements 1-21 (Task 17 part); design 02-design.md §9.2.
  * This script grows per task of the slice (Task 18 edits, Task 19a host hooks, Task 19 cascade delete).
  *
@@ -17,9 +17,16 @@
  * Negative controls (P12): the statement-6 predicate must reject a RacingFrame with a third field; the
  * "counts unchanged" predicate must reject counts with one more DObject.
  *
- * Expected on the branch head once Task 17 is in: only PASS lines, two `CONTROL ok ...` lines and
- * `SUMMARY pass=33 fail=0 controls_ok=2 controls_broken=0`, exit 0.
- * On the base (no executor.ts) every executor check fails: exit 1.
+ * Task 18 (task18, statements 22-35a and the Task 18 parts of 18 and 18a) runs on a second MLM project: O0's
+ * Bicycle and Component with createTopClabject, FrameMaterial with addEnumeration, then the edits of edits.ts
+ * (setPotency, setValue, setFlag, rename, setDataType, setLiterals), each read back from the store. U.alert calls
+ * are recorded from the JjodelEvents.TOAST event U.alert dispatches. Statement 35 saves, reloads and reopens.
+ * Negative control (P12): the statement-35 predicate must reject the three BC1 literals.
+ *
+ * Expected on the branch head once Tasks 17 and 18 are in: only PASS lines, three `CONTROL ok ...` lines and
+ * `SUMMARY pass=66 fail=0 controls_ok=3 controls_broken=0`, exit 0 (Task 17: 33 checks, 2 controls; Task 18: 33
+ * checks, 1 control). On a tree without executor.ts every executor check fails; without edits.ts every Task 18
+ * check that needs it fails: exit 1.
  *
  *   PROBE_URL=http://localhost:3075 MLM_BROWSER=msedge \
  *     node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/smoke/mlm/s5Instantiate.ts
@@ -627,12 +634,524 @@ async function task17(page: Page): Promise<void> {
     });
 }
 
+// ---------------------------------------------------------------- Task 18: edits and enumerations
+
+const ED = '/src/components/mlm/shell/edits.ts';
+const NO_SUCH_ID = 'Pointer_S5_NO_SUCH_ID';
+type Alert = { priority: string; title: string; message: string };
+
+/** Calls one export of any module in the page; returns its value, or the error text. A missing export is an error. */
+async function call(page: Page, url: string, name: string, args: unknown[]): Promise<{ ret: any; threw: string | null }> {
+    return page.evaluate(async (a: { url: string; name: string; args: unknown[] }) => {
+        try {
+            const mod = await import(a.url);
+            if (typeof mod[a.name] !== 'function') return { ret: undefined, threw: `${a.name} is not exported by ${a.url}` };
+            return { ret: await mod[a.name](...a.args), threw: null };
+        } catch (e) {
+            return { ret: undefined, threw: String((e as Error)?.message ?? e).split('\n')[0] };
+        }
+    }, { url, name, args });
+}
+
+/** Records every U.alert of the page: U.alert dispatches JjodelEvents.TOAST with { priority, title, message }
+ *  (common/U.tsx `alert`; 'w' -> priority 'warning', and with no message argument the text is the message). */
+async function recordAlerts(page: Page): Promise<void> {
+    await page.evaluate(async () => {
+        const w = window as any;
+        const reg: any = await import('/src/events/registry.ts');
+        w.__s5alerts = [];
+        window.addEventListener(reg.JjodelEvents.TOAST, (e: any) => w.__s5alerts.push({
+            priority: String(e.detail?.priority ?? ''), title: String(e.detail?.title ?? ''), message: String(e.detail?.message ?? ''),
+        }));
+    });
+}
+const alerts = (page: Page): Promise<Alert[]> => page.evaluate(() => [...((window as any).__s5alerts ?? [])]);
+const warned = (xs: Alert[], msg: string) => xs.filter((a) => a.priority === 'warning' && a.message === msg).length;
+
+/** An enumerator as stored: father, and its literal names in order (raw idlookup). */
+async function enumInfo(page: Page, id: string): Promise<{ exists: boolean; name: string | null; father: string | null; literals: string[]; literalIds: string[] }> {
+    return page.evaluate((x: string) => {
+        const idl = (window as any).store.getState().idlookup;
+        const e = idl[x];
+        const ids: string[] = e?.literals ?? [];
+        return { exists: !!e, name: e?.name ?? null, father: e?.father ?? null, literals: ids.map((l) => idl[l]?.name), literalIds: ids };
+    }, id);
+}
+
+/** The raw values of one slot of an MLM object, by slot name (no filtering). */
+async function slotValues(page: Page, objectId: string, slot: string): Promise<unknown[] | null> {
+    return page.evaluate((a: string[]) => {
+        const idl = (window as any).store.getState().idlookup;
+        const v = (idl[a[0]]?.features ?? []).map((x: string) => idl[x]).find((x: any) => idl[x?.instanceof]?.name === a[1]);
+        return v ? [...(v.values ?? [])] : null;
+    }, [objectId, slot]);
+}
+
+/** Polls read() until pred holds; returns the last read and whether it held. */
+async function readUntil(page: Page, pred: (els: Els) => boolean, timeout = 20000): Promise<{ els: Els; ok: boolean }> {
+    const end = Date.now() + timeout;
+    let els = await read(page);
+    while (!pred(els) && Date.now() < end) { await page.waitForTimeout(200); els = await read(page); }
+    return { els, ok: pred(els) };
+}
+
+async function signature(page: Page): Promise<string> {
+    return page.evaluate(async (a: string[]) => {
+        const r = await import(a[0]);
+        return String(r.deepModelSignature((window as any).store.getState(), a[1]));
+    }, [RD, need('deep')]);
+}
+
+const sameStored = (x: El | undefined, y: El | undefined) => eq(x, y);
+
+async function task18(page: Page): Promise<void> {
+    for (const k of Object.keys(I)) delete I[k];
+
+    await step('T18 setup: a second MLM project opens in the MLM tab; deep model, O0, mlmTypes, EDouble, EString; U.alert recorder installed', async () => {
+        const pid = await newMlmProject(page, `S5_T18_${Date.now()}`);
+        if (!pid) return [false, 'project not created or not opened'];
+        I.pid = pid;
+        const ids = await page.evaluate(async () => {
+            const w = window as any;
+            const idl = w.store.getState().idlookup;
+            const p = idl[w.LProject.getProject().id];
+            const deep = (p?.models ?? []).find((m: string) => idl[m]?._state?.mlm?.role === 'deepModel');
+            const types = deep ? (idl[deep].packages ?? []).find((pk: string) => idl[pk]?.name === 'mlmTypes') : undefined;
+            const mod = await import('/src/redux/selectors/selectors.ts');
+            const S = (mod as any).default ?? (mod as any).Selectors;
+            const prim = (n: string) => w.LPointerTargetable.from(S.getPrimitiveType(n)).id as string;
+            return { deep, types, EDouble: prim('EDouble'), EString: prim('EString') };
+        });
+        Object.assign(I, Object.fromEntries(Object.entries(ids).filter(([, v]) => !!v)));
+        const o0 = levelNamed(await read(page), 'O0');
+        if (o0) I.O0 = o0.id;
+        await recordAlerts(page);
+        return [!!(I.deep && I.types && I.EDouble && I.EString && I.O0), JSON.stringify({ pid, ...ids, O0: I.O0 })];
+    });
+
+    // Statement 22 (FR-3.1).
+    await step('S22 FR-3.1 createTopClabject(O0, Bicycle, (1,1,3)) and (O0, Component, (1,1,3)): ok, created [id]; both in O0\'s elements, types empty, stored potency (1,1,3)', async () => {
+        const out: unknown[] = [];
+        for (const name of ['Bicycle', 'Component']) {
+            await click(page);
+            const r = await call(page, ED, 'createTopClabject', [need('deep'), { levelId: need('O0'), name, pot: { start: 1, end: 1, depth: 3 } }]);
+            await settled(page);
+            const els = await read(page);
+            const c = r.ret?.ok && r.ret.created?.length === 1 ? els[r.ret.created[0]] : undefined;
+            out.push({ r, c });
+            if (!c || c.name !== name || c.cls !== 'Clabject' || c.container !== need('O0') || !eq(c.types, []) || !potIs(c.pot, 1, 1, 3)
+                || !els[need('O0')]?.elements?.includes(c.id)) return [false, JSON.stringify(out)];
+            I[name] = c.id;
+        }
+        return [true, JSON.stringify(out)];
+    });
+
+    // Statement 22a (C10).
+    await step('S22a FR-3.1 createTopClabject without pot: the clabject has no stored potency (all three slots empty)', async () => {
+        await click(page);
+        const r = await call(page, ED, 'createTopClabject', [need('deep'), { levelId: need('O0'), name: 'Loose' }]);
+        await settled(page);
+        const c = r.ret?.ok && r.ret.created?.[0] ? (await read(page))[r.ret.created[0]] : undefined;
+        const raw = c ? { start: await slotValues(page, c.id, 'start'), end: await slotValues(page, c.id, 'end'), depth: await slotValues(page, c.id, 'depth') } : null;
+        const empty = (xs: unknown[] | null | undefined) => (xs ?? []).filter((x) => x !== null && x !== undefined && x !== '').length === 0;
+        return [!!c && c.name === 'Loose' && potIs(c.pot, ...NONE) && !!raw && empty(raw.start) && empty(raw.end) && empty(raw.depth), JSON.stringify({ r, pot: c?.pot, raw })];
+    });
+
+    /** A refused async operation: ok false, the stage, a message; counts and history unchanged. */
+    const refusedT18 = async (label: string, url: string, name: string, args: () => unknown[], stage: string) => step(label, async () => {
+        const xs = args();
+        await click(page);
+        const b = await settled(page);
+        const r = await call(page, url, name, xs);
+        const a = await settled(page);
+        const x = r.ret as Exec | undefined;
+        return [!r.threw && x?.ok === false && x.stage === stage && typeof x.message === 'string' && x.message.length > 0 && sameCounts(a, b) && a.hist === b.hist,
+            JSON.stringify({ r, before: b, after: a })];
+    });
+    // Statement 22b (C10).
+    await refusedT18('S22b FR-3.1 createTopClabject with an empty name: { ok: false, stage: plan } with a message; nothing created; no undo entry',
+        ED, 'createTopClabject', () => [need('deep'), { levelId: need('O0'), name: '', pot: { start: 1, end: 1, depth: 1 } }], 'plan');
+    await refusedT18('S22b FR-3.1 createTopClabject named "Bicycle" on O0 (taken): { ok: false, stage: plan } with a message; nothing created; no undo entry',
+        ED, 'createTopClabject', () => [need('deep'), { levelId: need('O0'), name: 'Bicycle', pot: { start: 1, end: 1, depth: 1 } }], 'plan');
+
+    // Statement 23.
+    await step('S23 FR-3.1 one Undo after a createTopClabject: the clabject is gone and the counts are back', async () => {
+        await click(page);
+        const b = await settled(page);
+        const r = await call(page, ED, 'createTopClabject', [need('deep'), { levelId: need('O0'), name: 'Temp23', pot: { start: 1, end: 1, depth: 1 } }]);
+        await settled(page);
+        const created: string[] = r.ret?.created ?? [];
+        if (!r.ret?.ok || !created.length) return [false, JSON.stringify(r)];
+        await undo(page);
+        const g = await gone(page, created);
+        const a = await settled(page);
+        const still = Object.values(await read(page)).some((e) => e.name === 'Temp23');
+        return [g && !still && sameCounts(a, b), JSON.stringify({ r, g, still, before: b, after: a })];
+    });
+
+    await step('T18 setup: levels O1, O2, O3 with executeAddLevel', async () => {
+        for (const [from, name] of [['O0', 'O1'], ['O1', 'O2'], ['O2', 'O3']]) {
+            await click(page);
+            const r = await exec(page, 'executeAddLevel', [need('deep'), { typeModelId: need(from) }]);
+            await settled(page);
+            const e = r.created?.[0] ? (await read(page))[r.created[0]] : undefined;
+            if (!r.ok || e?.name !== name) return [false, JSON.stringify({ from, r, got: e?.name })];
+            I[name] = e.id;
+        }
+        return [true, ''];
+    });
+
+    // Statement 32 (FR-4.5).
+    await step('S32 FR-4.5 addEnumeration(O0, FrameMaterial, [steel, aluminum, carbon]): a DEnumerator in the mlmTypes package with those literals in that order; O0\'s ownedEnumerations lists it; created = [enumerator, ...literals]', async () => {
+        await click(page);
+        const r = await call(page, ED, 'addEnumeration', [need('deep'), { levelId: need('O0'), name: 'FrameMaterial', literals: ['steel', 'aluminum', 'carbon'] }]);
+        await settled(page);
+        const x = r.ret as Exec | undefined;
+        const en = x?.ok && x.created?.[0] ? await enumInfo(page, x.created[0]) : null;
+        const o0 = (await read(page))[need('O0')];
+        if (en?.exists) I.FrameMaterial = x!.created![0];
+        return [!!en && en.exists && en.name === 'FrameMaterial' && en.father === need('types') && eq(en.literals, ['steel', 'aluminum', 'carbon'])
+            && !!o0?.ownedEnumerations?.includes(x!.created![0]) && eq(x!.created, [x!.created![0], ...en.literalIds]), JSON.stringify({ r, en, owned: o0?.ownedEnumerations })];
+    });
+
+    // Statement 34 (FR-4.5).
+    await step('S34 FR-4.5 one Undo after an addEnumeration: the enumerator and its ownedEnumerations entry are gone; counts back', async () => {
+        await click(page);
+        const b = await settled(page);
+        const r = await call(page, ED, 'addEnumeration', [need('deep'), { levelId: need('O0'), name: 'Colour', literals: ['red', 'blue'] }]);
+        await settled(page);
+        const created: string[] = r.ret?.created ?? [];
+        const listed = created[0] ? !!(await read(page))[need('O0')]?.ownedEnumerations?.includes(created[0]) : false;
+        if (!r.ret?.ok || !created.length || !listed) return [false, JSON.stringify({ r, listed })];
+        await undo(page);
+        const g = await gone(page, created);
+        const a = await settled(page);
+        const owned = (await read(page))[need('O0')]?.ownedEnumerations ?? [];
+        const enumsAfter = await page.evaluate((t: string) => Object.values((window as any).store.getState().idlookup)
+            .filter((d: any) => d?.className === 'DEnumerator' && d.father === t).map((d: any) => d.name), need('types'));
+        return [g && !owned.includes(created[0]) && sameCounts(a, b) && eq(enumsAfter, ['FrameMaterial']), JSON.stringify({ g, owned, enumsAfter, before: b, after: a })];
+    });
+
+    await refusedT18('T18 addEnumeration with a duplicate literal: stage plan; nothing created; no undo entry (§9.3, planAddEnumeration refusal)',
+        ED, 'addEnumeration', () => [need('deep'), { levelId: need('O0'), name: 'Dup', literals: ['red', 'red'] }], 'plan');
+    await refusedT18('T18 addEnumeration with a name already on O0 (FrameMaterial): stage plan; nothing created; no undo entry (§9.3)',
+        ED, 'addEnumeration', () => { need('FrameMaterial'); return [need('deep'), { levelId: need('O0'), name: 'FrameMaterial', literals: ['x'] }]; }, 'plan');
+
+    await step('T18 setup: Component.weight EDouble (1,1,2), serialNumber EString (1,1,3); RacingBike : Bicycle and RacingFrame : Component on O1', async () => {
+        for (const [name, dt, d] of [['weight', 'EDouble', 2], ['serialNumber', 'EString', 3]] as const) {
+            await click(page);
+            const r = await exec(page, 'executeAddAttribute', [need('deep'), { ownerId: need('Component'), name, dataType: need(dt), pot: { start: 1, end: 1, depth: d } }]);
+            await settled(page);
+            if (!r.ok) return [false, `${name}: ${JSON.stringify(r)}`];
+        }
+        for (const [type, name] of [['Bicycle', 'RacingBike'], ['Component', 'RacingFrame']]) {
+            await click(page);
+            const r = await exec(page, 'executeInstantiate', [need('deep'), { typeId: need(type), targetModelId: need('O1'), name }]);
+            await settled(page);
+            if (!r.ok || !r.created?.length) return [false, `${name}: ${JSON.stringify(r)}`];
+            I[name] = r.created[0];
+        }
+        const rb = (await read(page))[need('RacingBike')];
+        return [potIs(rb?.pot, 1, 1, 2), JSON.stringify({ RacingBike: rb?.pot })];
+    });
+
+    // Statement 33 (FR-4.5).
+    await step('S33 FR-4.5 executeAddAttribute(RacingFrame, material, FrameMaterial, (1,1,1)): RacingFrame owns material whose type points at FrameMaterial', async () => {
+        await click(page);
+        const r = await exec(page, 'executeAddAttribute', [need('deep'), { ownerId: need('RacingFrame'), name: 'material', dataType: need('FrameMaterial'), pot: { start: 1, end: 1, depth: 1 } }]);
+        await settled(page);
+        const els = await read(page);
+        const m = r.ok && r.created?.[0] ? els[r.created[0]] : undefined;
+        const raw = m ? await slotValues(page, m.id, 'type') : null;
+        return [!!m && m.container === need('RacingFrame') && m.name === 'material' && m.dataType?.kind === 'enum' && m.dataType.id === need('FrameMaterial')
+            && eq(raw, [need('FrameMaterial')]), JSON.stringify({ r, dataType: m?.dataType, raw })];
+    });
+
+    await step('T18 setup: RocketA1XL : RacingFrame on O2 (weight (1,1,0) without value)', async () => {
+        await click(page);
+        const r = await exec(page, 'executeInstantiate', [need('deep'), { typeId: need('RacingFrame'), targetModelId: need('O2'), name: 'RocketA1XL' }]);
+        await settled(page);
+        if (!r.ok || !r.created?.length) return [false, JSON.stringify(r)];
+        I.RocketA1XL = r.created[0];
+        const els = await read(page);
+        const w = fieldsOf(els, els[I.RocketA1XL]).find((f) => f.name === 'weight');
+        if (w) I['RocketA1XL.weight'] = w.id;
+        return [!!w && potIs(w.pot, 1, 1, 0) && w.value === null, JSON.stringify(w)];
+    });
+
+    // Statements 27 and 28 (FR-7.1).
+    await step('S27 FR-7.1 setValue(RocketA1XL.weight, "920.0"): the slot holds exactly the string "920.0"', async () => {
+        const w = need('RocketA1XL.weight');
+        await click(page);
+        const r = await call(page, ED, 'setValue', [w, '920.0']);
+        const { ok } = await readUntil(page, (els) => els[w]?.value === '920.0');
+        await settled(page);
+        const raw = await slotValues(page, w, 'value');
+        return [!r.threw && ok && eq(raw, ['920.0']), JSON.stringify({ r, raw })];
+    });
+    await step('S28 FR-7.1 setValue(attribute, null) clears the value (no value stored, read back as null)', async () => {
+        const w = need('RocketA1XL.weight');
+        await click(page);
+        const r = await call(page, ED, 'setValue', [w, null]);
+        const { ok } = await readUntil(page, (els) => els[w]?.value === null);
+        await settled(page);
+        const raw = (await slotValues(page, w, 'value')) ?? [];
+        return [!r.threw && ok && raw.filter((x) => x !== null && x !== undefined && x !== '').length === 0, JSON.stringify({ r, raw })];
+    });
+
+    // Statements 25 and 26 (FR-5.1).
+    {
+        let b: Snap | null = null; let a: Snap | null = null;
+        await step('S25 FR-5.1 setPotency(RacingBike, (2,1,1)): the stored potency is (2,1,1)', async () => {
+            const rb = need('RacingBike');
+            await click(page);
+            b = await settled(page);
+            const r = await call(page, ED, 'setPotency', [rb, { start: 2, end: 1, depth: 1 }]);
+            const { ok, els } = await readUntil(page, (x) => potIs(x[rb]?.pot, 2, 1, 1));
+            a = await settled(page);
+            return [!r.threw && ok, JSON.stringify({ r, pot: els[rb]?.pot })];
+        });
+        await step('S26 FR-5.1 that setPotency added exactly one undo entry, and one Ctrl+Z restores all three slots to (1,1,2)', async () => {
+            if (!b || !a) throw new Error('setup missing: S25 snapshots');
+            const rb = need('RacingBike');
+            await undo(page);
+            const { ok, els } = await readUntil(page, (x) => potIs(x[rb]?.pot, 1, 1, 2));
+            return [a.hist === b.hist + 1 && b.hist >= 0 && ok, JSON.stringify({ before: b, after: a, pot: els[rb]?.pot })];
+        });
+    }
+
+    // Statement 29 (C4, C16): edits write what they are given.
+    await step('S29 FR-5.1 setPotency writes a partial potency (3, -, -) and an inconsistent one (3,1,1) as given, without refusal', async () => {
+        const rb = need('RacingBike');
+        await click(page);
+        const r1 = await call(page, ED, 'setPotency', [rb, { start: 3, end: null, depth: null }]);
+        const p1 = await readUntil(page, (x) => potIs(x[rb]?.pot, 3, null, null));
+        await click(page);
+        const r2 = await call(page, ED, 'setPotency', [rb, { start: 3, end: 1, depth: 1 }]);
+        const p2 = await readUntil(page, (x) => potIs(x[rb]?.pot, 3, 1, 1));
+        await settled(page);
+        return [!r1.threw && !r2.threw && p1.ok && p2.ok, JSON.stringify({ r1, r2, partial: p1.els[rb]?.pot, inconsistent: p2.els[rb]?.pot })];
+    });
+    await step('S29 FR-5 (C16) rename(Component, "Bicycle"), a name its sibling already uses, writes that name as given; renaming back works', async () => {
+        const c = need('Component');
+        await click(page);
+        const r1 = await call(page, ED, 'rename', [c, 'Bicycle']);
+        const d = await readUntil(page, (x) => x[c]?.name === 'Bicycle');
+        await click(page);
+        const r2 = await call(page, ED, 'rename', [c, 'Component']);
+        const back = await readUntil(page, (x) => x[c]?.name === 'Component');
+        await settled(page);
+        return [!r1.threw && !r2.threw && d.ok && back.ok, JSON.stringify({ r1, r2, dup: d.els[c]?.name, back: back.els[c]?.name })];
+    });
+    await step('S29 FR-7.1 setValue writes a value the checker would flag ("heavy" on an EDouble field) as given', async () => {
+        const w = need('RocketA1XL.weight');
+        await click(page);
+        const r = await call(page, ED, 'setValue', [w, 'heavy']);
+        const { ok } = await readUntil(page, (els) => els[w]?.value === 'heavy');
+        await click(page);
+        await call(page, ED, 'setValue', [w, '920.0']);
+        await readUntil(page, (els) => els[w]?.value === '920.0');
+        await settled(page);
+        return [!r.threw && ok, JSON.stringify(r)];
+    });
+
+    // Statement 31 (FR-5).
+    await step('S31 FR-5 rename(attribute, "x") and setDataType(attribute, EString): name "x", type pointer at Jjodel\'s EString', async () => {
+        await click(page);
+        const r = await exec(page, 'executeAddAttribute', [need('deep'), { ownerId: need('Bicycle'), name: 'tmp31', dataType: need('EDouble'), pot: { start: 1, end: 1, depth: 1 } }]);
+        await settled(page);
+        if (!r.ok || !r.created?.length) return [false, JSON.stringify(r)];
+        const t = r.created[0];
+        I.tmp31 = t;
+        await click(page);
+        const r1 = await call(page, ED, 'rename', [t, 'x']);
+        await click(page);
+        const r2 = await call(page, ED, 'setDataType', [t, need('EString')]);
+        const { ok, els } = await readUntil(page, (x) => x[t]?.name === 'x' && x[t]?.dataType?.id === need('EString'));
+        await settled(page);
+        const raw = await slotValues(page, t, 'type');
+        return [!r1.threw && !r2.threw && ok && els[t]?.dataType?.kind === 'primitive' && eq(raw, [need('EString')]), JSON.stringify({ r1, r2, el: els[t], raw })];
+    });
+    await step('S31 FR-5 setDataType(attribute, FrameMaterial) points the attribute at the enumerator (§9.3: a primitive or a DEnumerator id)', async () => {
+        const t = need('tmp31');
+        await click(page);
+        const r = await call(page, ED, 'setDataType', [t, need('FrameMaterial')]);
+        const { ok, els } = await readUntil(page, (x) => x[t]?.dataType?.kind === 'enum' && x[t]?.dataType?.id === need('FrameMaterial'));
+        await settled(page);
+        return [!r.threw && ok, JSON.stringify({ r, dataType: els[t]?.dataType })];
+    });
+
+    // Statement 30 (C4).
+    await step('S30 every single-gesture edit and setLiterals with an id that resolves to no element changes nothing (signature, counts, history); setLiterals on a non-enumerator id too', async () => {
+        await click(page);
+        const b = await settled(page);
+        const sb = await signature(page);
+        const fmB = await enumInfo(page, need('FrameMaterial'));
+        const calls: [string, unknown[]][] = [
+            ['setPotency', [NO_SUCH_ID, { start: 9, end: 9, depth: 9 }]], ['setValue', [NO_SUCH_ID, 'v']], ['setFlag', [NO_SUCH_ID, 'isAbstract', true]],
+            ['rename', [NO_SUCH_ID, 'n']], ['setDataType', [NO_SUCH_ID, need('EString')]], ['setLiterals', [NO_SUCH_ID, ['a']]], ['setLiterals', [need('Component'), ['a', 'b']]],
+        ];
+        const rs = [];
+        for (const [n, xs] of calls) rs.push({ n, ...(await call(page, ED, n, xs)) });
+        const a = await settled(page);
+        const sa = await signature(page);
+        const fmA = await enumInfo(page, need('FrameMaterial'));
+        // §9.3: they return nothing and change nothing; a throw is not "nothing" (it reaches the UI as an error).
+        const threw = rs.filter((x) => x.threw !== null);
+        return [threw.length === 0 && sa === sb && sameCounts(a, b) && a.hist === b.hist && eq(fmA, fmB), JSON.stringify({ rs, before: b, after: a, sigSame: sa === sb })];
+    });
+
+    // Statement 24 (FR-3.3).
+    await step('S24 FR-3.3 setFlag(Component, isAbstract, true): stored true, potency still (1,1,3), a later Instantiate of Component is refused (stage plan, nothing created); setFlag(..., false) stores false', async () => {
+        const c = need('Component');
+        await click(page);
+        const r = await call(page, ED, 'setFlag', [c, 'isAbstract', true]);
+        const on = await readUntil(page, (x) => x[c]?.isAbstract === true);
+        await click(page);
+        const b = await settled(page);
+        const inst = await exec(page, 'executeInstantiate', [need('deep'), { typeId: c, targetModelId: need('O1'), name: 'X24' }]);
+        const a = await settled(page);
+        await click(page);
+        const r2 = await call(page, ED, 'setFlag', [c, 'isAbstract', false]);
+        const off = await readUntil(page, (x) => x[c]?.isAbstract === false);
+        await settled(page);
+        return [!r.threw && !r2.threw && on.ok && potIs(on.els[c]?.pot, 1, 1, 3) && inst.ok === false && inst.stage === 'plan' && sameCounts(a, b) && off.ok,
+            JSON.stringify({ r, on: on.els[c]?.isAbstract, pot: on.els[c]?.pot, inst, off: off.els[c]?.isAbstract })];
+    });
+
+    // Statement 18 (C5), the Task 18 operations: createTopClabject and addEnumeration take part in the lock.
+    const busyNames = ['BusyTop', 'BusyEnum', 'Busy_L18'];
+    const rounds: [string, string][] = [[ED, 'createTopClabject'], [ED, 'addEnumeration'], [EX, 'executeInstantiate']];
+    for (const [sUrl, sName] of rounds) {
+        await step(`S18 while ${sName} runs, createTopClabject, addEnumeration and executeAddLevel started in the same tick each return exactly the BUSY refusal; the first completes ok; nothing of the refused ones is created`, async () => {
+            const tag = Date.now();
+            const firstArgs: Record<string, unknown[]> = {
+                createTopClabject: [need('deep'), { levelId: need('O0'), name: `Conc_${tag}`, pot: { start: 1, end: 1, depth: 1 } }],
+                addEnumeration: [need('deep'), { levelId: need('O0'), name: `ConcEnum_${tag}`, literals: ['a'] }],
+                executeInstantiate: [need('deep'), { typeId: need('RocketA1XL'), targetModelId: need('O3'), name: `Conc_${tag}` }],
+            };
+            const seconds: [string, string, unknown[]][] = [
+                [ED, 'createTopClabject', [need('deep'), { levelId: need('O0'), name: 'BusyTop', pot: { start: 1, end: 1, depth: 1 } }]],
+                [ED, 'addEnumeration', [need('deep'), { levelId: need('O0'), name: 'BusyEnum', literals: ['a'] }]],
+                [EX, 'executeAddLevel', [need('deep'), { typeModelId: need('O0'), name: 'Busy_L18' }]],
+            ];
+            await click(page);
+            const out = await page.evaluate(async (a: any) => {
+                try {
+                    const mods: Record<string, any> = { [a.ed]: await import(a.ed), [a.ex]: await import(a.ex) };
+                    const p1 = mods[a.sUrl][a.sName](...a.firstArgs);
+                    const during = mods[a.ex].isExecuting();
+                    const r2 = await Promise.all(a.seconds.map(([u, n, xs]: [string, string, unknown[]]) => mods[u][n](...xs)));
+                    const r1 = await p1;
+                    return { during, after: mods[a.ex].isExecuting(), r1, r2 };
+                } catch (e) { return { error: String((e as Error)?.message ?? e).split('\n')[0] }; }
+            }, { ed: ED, ex: EX, sUrl, sName, firstArgs: firstArgs[sName], seconds });
+            await settled(page);
+            const leaked = await page.evaluate((ns: string[]) => Object.values((window as any).store.getState().idlookup)
+                .filter((d: any) => (d?.className === 'DObject' || d?.className === 'DEnumerator') && ns.includes(d.name)).map((d: any) => d.name), busyNames);
+            const o = out as any;
+            const ok = !o.error && o.r1?.ok === true && o.during === true && o.after === false && o.r2.length === 3 && o.r2.every((x: unknown) => eq(x, BUSY)) && leaked.length === 0;
+            return [ok, JSON.stringify({ out, leaked })];
+        });
+    }
+
+    // Statement 18a (C5).
+    await step('S18a while an executeInstantiate runs, setPotency, setValue, setFlag, rename, setDataType and setLiterals change nothing and each shows U.alert(\'w\', "Another MLM operation is running.")', async () => {
+        const watch = [need('RacingBike'), need('RocketA1XL.weight'), need('Bicycle'), need('tmp31')];
+        const pick = (els: Els) => watch.map((x) => els[x]);
+        const before = pick(await read(page));
+        const fmB = await enumInfo(page, need('FrameMaterial'));
+        const nB = warned(await alerts(page), BUSY.message);
+        await click(page);
+        const out = await page.evaluate(async (a: any) => {
+            try {
+                const ex = await import(a.ex);
+                const ed = await import(a.ed);
+                const p1 = ex.executeInstantiate(a.deep, { typeId: a.rocket, targetModelId: a.o3, name: `Conc18a_${Date.now()}` });
+                const during = ex.isExecuting();
+                ed.setPotency(a.rb, { start: 5, end: 5, depth: 5 });
+                ed.setValue(a.w, 'busy');
+                ed.setFlag(a.bicycle, 'isAbstract', true);
+                ed.rename(a.bicycle, 'BusyName');
+                ed.setDataType(a.tmp, a.edouble);
+                ed.setLiterals(a.fm, ['busy']);
+                const r1 = await p1;
+                return { during, r1 };
+            } catch (e) { return { error: String((e as Error)?.message ?? e).split('\n')[0] }; }
+        }, { ex: EX, ed: ED, deep: need('deep'), rocket: need('RocketA1XL'), o3: need('O3'), rb: need('RacingBike'), w: need('RocketA1XL.weight'),
+            bicycle: need('Bicycle'), tmp: need('tmp31'), edouble: need('EDouble'), fm: need('FrameMaterial') });
+        await settled(page);
+        const after = pick(await read(page));
+        const fmA = await enumInfo(page, need('FrameMaterial'));
+        const nA = warned(await alerts(page), BUSY.message);
+        const o = out as any;
+        const unchanged = before.every((x, i) => sameStored(x, after[i])) && eq(fmA, fmB);
+        return [!o.error && o.during === true && o.r1?.ok === true && unchanged && nA - nB === 6, JSON.stringify({ out, unchanged, busyAlerts: `${nB} -> ${nA}` })];
+    });
+
+    // Statement 35a (C9).
+    for (const [label, lits, msg] of [
+        ['an empty literal', ['steel', ''], "Enumeration 'FrameMaterial' has an empty literal (R-FEAT-2)"],
+        ['a duplicate literal', ['steel', 'carbon', 'steel'], "Enumeration 'FrameMaterial' has the literal 'steel' twice (R-FEAT-2)"],
+        ['no literal (edge)', [], "Enumeration 'FrameMaterial' needs at least one literal (R-FEAT-2)"],
+    ] as [string, string[], string][]) {
+        await step(`S35a FR-4.5 setLiterals(FrameMaterial) with ${label} changes nothing and shows U.alert('w', the literalsProblem message)`, async () => {
+            const fm = need('FrameMaterial');
+            await click(page);
+            const b = await settled(page);
+            const eb = await enumInfo(page, fm);
+            const nB = warned(await alerts(page), msg);
+            const r = await call(page, ED, 'setLiterals', [fm, lits]);
+            const a = await settled(page);
+            const ea = await enumInfo(page, fm);
+            const nA = warned(await alerts(page), msg);
+            return [!r.threw && eq(ea, eb) && sameCounts(a, b) && nA - nB === 1, JSON.stringify({ r, literals: ea.literals, alerts: `${nB} -> ${nA}` })];
+        });
+    }
+
+    // Statement 35 (FR-4.5), last: it reloads the page.
+    await step('S35 FR-4.5 setLiterals(FrameMaterial, [steel, aluminum, carbon, titanium]), save, reload: FrameMaterial has those four literals in that order', async () => {
+        const fm = need('FrameMaterial');
+        const want = ['steel', 'aluminum', 'carbon', 'titanium'];
+        const four = (xs: string[]) => eq(xs, want);
+        // Negative control (P12): the predicate must reject the three BC1 literals.
+        control('negative control (P12): the statement-35 predicate accepts [steel, aluminum, carbon]', four(['steel', 'aluminum', 'carbon']));
+        await click(page);
+        const r = await call(page, ED, 'setLiterals', [fm, want]);
+        const set = await waitUntil(page, (a: any) => {
+            const idl = (window as any).store.getState().idlookup;
+            return JSON.stringify((idl[a.fm]?.literals ?? []).map((l: string) => idl[l]?.name)) === JSON.stringify(a.want);
+        }, { fm, want }, 20000);
+        await settled(page);
+        if (r.threw || !set) return [false, JSON.stringify({ r, now: (await enumInfo(page, fm)).literals })];
+        await page.evaluate(async () => {
+            const w = window as any;
+            const mod = await import('/src/api/persistance/projects.ts');
+            await (mod as any).ProjectsApi.save(w.LProject.getProject(), { silent: true });
+        });
+        await page.waitForTimeout(1500);
+        await page.goto(`${URL}/#/allProjects`, { waitUntil: 'domcontentloaded', timeout: 300000 });
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: 300000 });
+        await page.locator('button', { hasText: 'New Project' }).first().waitFor({ state: 'visible', timeout: 300000 });
+        await page.goto(`${URL}/#/project?id=${need('pid')}`, { waitUntil: 'domcontentloaded', timeout: 300000 });
+        await waitUntil(page, (id: string) => (window as any).LProject?.getProject?.()?.id === id && !!(window as any).store?.getState?.().idlookup?.[id], need('pid'));
+        const loaded = await waitUntil(page, (x: string) => !!(window as any).store.getState().idlookup[x], fm, WAIT_MS);
+        const after = await enumInfo(page, fm);
+        return [loaded && four(after.literals), JSON.stringify({ loaded, after: after.literals })];
+    });
+}
+
 async function main(): Promise<number> {
     const { browser, page } = await launch();
     try {
         await task17(page);
     } catch (e) {
-        check('s5Instantiate ran to the end', false, e instanceof Error ? e.stack ?? e.message : String(e));
+        check('s5Instantiate ran to the end (Task 17 part)', false, e instanceof Error ? e.stack ?? e.message : String(e));
+    }
+    try {
+        await task18(page);
+    } catch (e) {
+        check('s5Instantiate ran to the end (Task 18 part)', false, e instanceof Error ? e.stack ?? e.message : String(e));
     } finally {
         await browser.close();
     }
