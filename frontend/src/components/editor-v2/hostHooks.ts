@@ -14,8 +14,13 @@ import type { ContextMenuItem } from './ContextMenu';
 export interface EditorV2HostHooks {
   /** Extra or replacement items for a node's context menu; receives Jjodel's default items. */
   nodeMenuItems?: (nodeId: string, defaults: ContextMenuItem[]) => ContextMenuItem[];
-  /** Called before any node delete (menu, keys, cut). Return true when the host has taken over. */
-  onDeleteRequest?: (nodeIds: readonly string[]) => boolean;
+  /** Called before any delete whose selection has a node (menu, keys, toolbar, cut), with the selected node ids and the
+   *  selected edge ids (objects drawn as edges excluded; none from the node menu). Return true when the host has taken
+   *  over: EditorV2 then deletes nothing of that call. (Edge ids added 2026-11-26, Elias; architecture §6.3.) */
+  onDeleteRequest?: (nodeIds: readonly string[], edgeIds: readonly string[]) => boolean;
+  /** Called before an edges-only delete (keys, toolbar, cut) and the edge menu's "Delete reference" / "Delete inheritance",
+   *  with the edge ids. Return true when the host has taken over: EditorV2 then deletes nothing. (Added 2026-11-26, Elias.) */
+  onEdgeDeleteRequest?: (edgeIds: readonly string[]) => boolean;
   /** Hide the palette of metaclasses. */
   hidePalette?: boolean;
   /** Replace the ELK layout used on open and by the toolbar's Auto layout. */
@@ -30,8 +35,16 @@ export function applyNodeMenu(hooks: EditorV2HostHooks | undefined, nodeId: stri
   return hooks?.nodeMenuItems ? hooks.nodeMenuItems(nodeId, defaults) : defaults;
 }
 
-/** True when the host takes over the delete of these nodes: false when there is no hook or no id; otherwise the hook's answer. */
-export function hostTakesDelete(hooks: EditorV2HostHooks | undefined, nodeIds: readonly string[]): boolean {
+/** True when the host takes over the delete of these nodes (and these selected edges): false when there is no hook or no
+ *  node id (the hook is then not called); otherwise the hook's answer. */
+export function hostTakesDelete(hooks: EditorV2HostHooks | undefined, nodeIds: readonly string[], edgeIds: readonly string[] = []): boolean {
   if (!hooks?.onDeleteRequest || nodeIds.length === 0) return false;
-  return hooks.onDeleteRequest(nodeIds) === true;
+  return hooks.onDeleteRequest(nodeIds, edgeIds) === true;
+}
+
+/** True when the host takes over the delete of these edges: false when there is no hook or no edge id (the hook is then
+ *  not called); otherwise the hook's answer. */
+export function hostTakesEdgeDelete(hooks: EditorV2HostHooks | undefined, edgeIds: readonly string[]): boolean {
+  if (!hooks?.onEdgeDeleteRequest || edgeIds.length === 0) return false;
+  return hooks.onEdgeDeleteRequest(edgeIds) === true;
 }
