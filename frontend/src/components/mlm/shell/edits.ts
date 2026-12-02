@@ -10,10 +10,11 @@ import { LPointerTargetable, store } from '../../../joiner';
 import type { DState } from '../../../joiner';
 import { U } from '../../../common/U';
 import { createInstance } from '../../editor-v2/hooks/createAdapter';
+import { syncDeleteVertex } from '../../editor-v2/sync/canvasToJjom';
 import { buildIndex } from '../../../model/mlm/deepIndex';
 import { MLM_TYPES_PACKAGE } from '../../../model/mlm/languageSpec';
-import { planAddEnumeration } from '../../../model/mlm/plans';
-import type { Refusal } from '../../../model/mlm/plans';
+import { planAddEnumeration, planDelete } from '../../../model/mlm/plans';
+import type { DeletePlan, Refusal } from '../../../model/mlm/plans';
 import type { DeepModel, Id, StoredPotency } from '../../../model/mlm/types';
 import { readDeepModel } from './deepModelReader';
 import { pointerOf } from './mlmMarker';
@@ -254,4 +255,74 @@ export function setLiterals(enumeratorId: Id, literals: readonly string[]): void
     for (let i = 0; i < common; i++) if (idl()[E[i]]?.name !== literals[i]) L(E[i]).name = literals[i];
     for (let i = E.length; i < literals.length; i++) L(enumeratorId).addLiteral(literals[i]);
     for (let i = E.length - 1; i >= literals.length; i--) L(E[i]).delete();
+}
+
+// ---------------------------------------------------------------- delete with cascade (Task 19; FR-5.2, FR-5.3)
+
+/** Every DVertex of an element, over the whole lookup (the test of EditorV2.tsx:216; no graph id is given here). */
+const vertexIdsOf = (elementId: Id): Id[] => {
+    const look = idl();
+    return Object.keys(look).filter((k) => look[k]?.className === 'DVertex' && look[k]?.model === elementId);
+};
+
+/**
+ * Deletes ids with everything planDelete adds (instances, fields, contained clabjects, a level's enumerations), in one
+ * undo entry. `confirm` is called only when clabjects other than the requested ones go (C6), with their names by level,
+ * then name. An element with a vertex goes through `syncDeleteVertex` (its edges first, then the element and every
+ * vertex of it); one without, such as an enumerator, through `L(id).delete()` (design §5.3).
+ */
+export function deleteWithCascade(modelId: Id, ids: readonly Id[], confirm: (s: DeletePlan['summary'], names: readonly string[]) => Promise<boolean>): Promise<ExecResult> {
+    return runExclusive(async () => {
+        const m = deepNow(modelId);
+        const plan = planDelete(m, buildIndex(m), ids);
+        if (!plan.ok) return { ok: false, stage: 'plan', message: plan.message };
+
+        const levelOf = (x: Id): number => {
+            const c = m.elements.get(m.elements.get(x)?.container ?? '');
+            return c?.cls === 'Model' && c.level != null ? c.level : Number.MAX_SAFE_INTEGER;
+        };
+        const nameOfEl = (x: Id): string => m.elements.get(x)?.name ?? x;
+        const others = plan.cascade.filter((x) => m.elements.get(x)?.cls === 'Clabject')
+            .sort((a, b) => levelOf(a) - levelOf(b) || (nameOfEl(a) < nameOfEl(b) ? -1 : nameOfEl(a) > nameOfEl(b) ? 1 : 0));
+        if (others.length > 0 && !(await confirm(plan.summary, others.map(nameOfEl)))) {
+            return { ok: false, stage: 'plan', message: 'Delete cancelled.' };
+        }
+        // The dialog is modal, but Jjodel's own panels can still edit meanwhile.
+        if (plan.order.some((x) => !idl()[x])) {
+            return { ok: false, stage: 'preflight', message: 'The model changed while the dialog was open; nothing was deleted.' };
+        }
+
+        const fail: { msg: string | null } = { msg: null };
+        try {
+            await inUndoGroup(async () => {
+                try {
+                    const vertices: Id[] = [];
+                    const literals: Id[] = [];
+                    for (const id of plan.order) {
+                        if (!idl()[id]) continue;
+                        // An enumerator goes with its literals (Elias C19): its .delete() leaves the DEnumLiteral records.
+                        if (idl()[id]?.className === 'DEnumerator') {
+                            const ls = literalIds(id);
+                            for (const l of ls) L(l)?.delete();
+                            literals.push(...ls);
+                        }
+                        const vs = vertexIdsOf(id);
+                        if (vs.length > 0) syncDeleteVertex(vs[0]);
+                        else L(id).delete();
+                        vertices.push(...vs);
+                    }
+                    // The element's .delete() leaves its DVertex records (measured 2026-12-01, 04-implementation.md T19.3):
+                    // delete them too, so no vertex remains whose element was deleted (statement 63).
+                    for (const v of vertices) L(v)?.delete();
+                    await waitFor('the deleted elements, their literals and vertices to leave idlookup',
+                        () => plan.order.every((x) => !idl()[x]) && literals.every((l) => !idl()[l]) && vertices.every((v) => !idl()[v]));
+                } catch (e) { fail.msg = msgOf(e); }
+            });
+        } catch (e) {
+            if (fail.msg === null) fail.msg = msgOf(e);
+        }
+        // A failed delete keeps what it deleted, as one undo entry (design §5.3 step 4; no rollback).
+        if (fail.msg !== null) return { ok: false, stage: 'host', message: fail.msg };
+        return { ok: true, created: [] };
+    });
 }

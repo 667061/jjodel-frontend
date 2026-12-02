@@ -23,10 +23,17 @@
  * are recorded from the JjodelEvents.TOAST event U.alert dispatches. Statement 35 saves, reloads and reopens.
  * Negative control (P12): the statement-35 predicate must reject the three BC1 literals.
  *
- * Expected on the branch head once Tasks 17 and 18 are in: only PASS lines, three `CONTROL ok ...` lines and
- * `SUMMARY pass=66 fail=0 controls_ok=3 controls_broken=0`, exit 0 (Task 17: 33 checks, 2 controls; Task 18: 33
- * checks, 1 control). On a tree without executor.ts every executor check fails; without edits.ts every Task 18
- * check that needs it fails: exit 1.
+ * Task 19 (task19, statements 44-63a and the delete parts of 18, 18a, 18b) runs on a third MLM project with BC1
+ * built through the shell: the MLM tab's node and edge menus, the Delete key, the ConfirmDialog, deleteWithCascade
+ * at the shell (with a confirm callback of the script), leftover vertices and edges, Undo.
+ * Negative controls (P12): the statement-51 dialog predicate must reject a dialog naming only RocketA1XL; the
+ * statement-47 predicate must reject the store selection read before the menu action (Lonely).
+ * Nodes are not placed until S7 and nothing fits the view, so the UI helpers click only points that hit their target
+ * (document.elementFromPoint) and pan the canvas with drags on the empty pane when needed (05-test-recheck.md).
+ *
+ * Expected on the branch head once Tasks 17, 18, 19a and 19 are in: only PASS lines, five `CONTROL ok ...` lines and
+ * `SUMMARY pass=90 fail=0 controls_ok=5 controls_broken=0`, exit 0 (Task 17: 33 checks, 2 controls; Task 18: 33
+ * checks, 1 control; Task 19: 24 checks, 2 controls). On a tree without a task's module, that task's checks fail: exit 1.
  *
  *   PROBE_URL=http://localhost:3075 MLM_BROWSER=msedge \
  *     node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/smoke/mlm/s5Instantiate.ts
@@ -1141,6 +1148,739 @@ async function task18(page: Page): Promise<void> {
     });
 }
 
+// ---------------------------------------------------------------- Task 19: cascade delete and the MLM tab's hooks
+
+const EDGE_NOTE = "Types, supertypes and level membership can't be removed by deleting an edge.";
+const DELETE_ITEM = 'Delete (with instances)…';
+/** A node's data-id is its DVertex id, and DVertex.model is the element's id (measured 2026-12-01 on :3075:
+ *  the MLM tab's O0 node has the data-id of a DVertex whose model is O0). Returns the node's selector, or a selector
+ *  that matches nothing when the element has no node on the canvas. */
+async function nodeOf(page: Page, elementId: string): Promise<string> {
+    const vid = await page.evaluate((a: string[]) => {
+        const idl = (window as any).store.getState().idlookup as Record<string, any>;
+        const ids = [...document.querySelectorAll(`${a[0]} .react-flow__node`)].map((e) => e.getAttribute('data-id') ?? '');
+        return ids.find((x) => idl[x]?.className === 'DVertex' && idl[x].model === a[1]) ?? null;
+    }, [TAB, elementId]);
+    return `${TAB} .react-flow__node[data-id="${vid ?? 'no-node-for-' + elementId}"]`;
+}
+const EDGE = (id: string) => `${TAB} .react-flow__edge[data-id="${id}"]`;
+const noted = (xs: Alert[]) => xs.filter((a) => a.priority === 'info' && a.message === EDGE_NOTE).length;
+
+/** What a delete check compares: counts, history, the reader's signature, and the stored shape of some elements. */
+async function stateOf(page: Page, ids: string[]): Promise<{ snap: Snap; sig: string; els: Record<string, unknown> }> {
+    const snap = await settled(page);
+    const sig = await signature(page);
+    const all = await read(page);
+    const els = Object.fromEntries(ids.map((x) => {
+        const e = all[x];
+        return [x, e ? { name: e.name, types: e.types, pot: e.pot, value: e.value ?? null, container: e.container, features: e.features ?? null } : null];
+    }));
+    return { snap, sig, els };
+}
+
+/** DVertex records whose element is one of ids, and edge records (start/end vertex) touching one of ids. */
+async function leftovers(page: Page, ids: string[]): Promise<{ vertices: number; edges: number }> {
+    return page.evaluate((xs: string[]) => {
+        const idl = (window as any).store.getState().idlookup as Record<string, any>;
+        const set = new Set(xs);
+        let vertices = 0, edges = 0;
+        for (const d of Object.values(idl)) {
+            if (d?.className === 'DVertex' && set.has(d.model)) vertices++;
+            if (d && typeof d.start === 'string' && typeof d.end === 'string' && (set.has(idl[d.start]?.model) || set.has(idl[d.end]?.model))) edges++;
+        }
+        return { vertices, edges };
+    }, ids);
+}
+
+/** All MLM element ids at or below the given ones (clabjects and their fields), from the reader. */
+function closure(els: Els, roots: string[]): string[] {
+    const out = new Set<string>();
+    const add = (x: string) => {
+        if (out.has(x) || !els[x]) return;
+        out.add(x);
+        for (const f of els[x].features ?? []) add(f);
+        for (const c of els[x].elements ?? []) add(c);
+    };
+    roots.forEach(add);
+    return [...out];
+}
+
+/** Closes an open context menu: Escape, then a click on the MLM column if one is still open. A menu left open would
+ *  otherwise be read as the next menu (seen in the red run of 2026-12-01: the level's menu read as the clabject's). */
+async function closeMenus(page: Page): Promise<void> {
+    await page.keyboard.press('Escape');
+    if (await page.locator('.context-menu').count()) {
+        const col = await page.locator('.dock-tabpane-active .mlm-column').first().boundingBox();
+        if (col) await page.mouse.click(col.x + 8, col.y + col.height - 8);
+    }
+    await waitUntil(page, () => !document.querySelector('.context-menu'), undefined, 3000);
+}
+
+async function relayout(page: Page): Promise<void> {
+    await closeMenus(page);
+    // A DOM click, as hostHooksSmoke.ts clicks the toolbar: not blocked by an overlay left by a failed earlier check.
+    const ok = await page.evaluate((tab: string) => {
+        const b = document.querySelector(`${tab} button[title="Auto layout"]`) as HTMLButtonElement | null;
+        if (!b) return false;
+        b.click();
+        return true;
+    }, TAB);
+    if (ok) await page.waitForTimeout(2500);
+}
+
+/** Whether the topmost element at (x, y) lies inside the element that sel matches (not under the minimap, another
+ *  node or outside the pane). */
+async function hits(page: Page, sel: string, x: number, y: number): Promise<boolean> {
+    return page.evaluate((a: { sel: string; x: number; y: number }) => !!document.elementFromPoint(a.x, a.y)?.closest(a.sel), { sel, x, y });
+}
+
+/** Pans the canvas until the screen point (x, y) lies near the pane's centre, with drags that start on empty pane
+ *  spots. Needed because nodes are not placed until S7 and nothing fits the view: Auto layout leaves the viewport as
+ *  it is, the toolbar has only Zoom in/out and Reset zoom, the wheel does not pan, and the minimap covers the pane's
+ *  bottom right (all measured 2026-12-02 on :3075). A 100 px drag on the empty pane moves the view by 100 px.
+ *  Returns where the point is after the pans. */
+async function panTo(page: Page, x: number, y: number): Promise<{ x: number; y: number }> {
+    for (let i = 0; i < 8; i++) {
+        const pane = await page.locator(`${TAB} .react-flow__pane`).first().boundingBox();
+        if (!pane) throw new Error('no visible canvas pane in the active tab');
+        let dx = pane.x + pane.width / 2 - x, dy = pane.y + pane.height / 2 - y;
+        if (Math.abs(dx) < 30 && Math.abs(dy) < 30) break;
+        let s: { x: number; y: number } | null = null;
+        for (let k = 0; k < 4 && !s; k++) {
+            s = await page.evaluate((a: { t: string; dx: number; dy: number }) => {
+                const p = document.querySelector(`${a.t} .react-flow__pane`) as HTMLElement | null;
+                if (!p) return null;
+                const r = p.getBoundingClientRect();
+                const inside = (u: number, v: number) => u > r.left + 10 && u < r.right - 10 && v > r.top + 10 && v < r.bottom - 10;
+                for (let v = r.top + 15; v < r.bottom - 10; v += 25) {
+                    for (let u = r.left + 15; u < r.right - 10; u += 25) {
+                        if (document.elementFromPoint(u, v) === p && inside(u + a.dx, v + a.dy) && document.elementFromPoint(u + a.dx, v + a.dy) !== null) return { x: u, y: v };
+                    }
+                }
+                return null;
+            }, { t: TAB, dx, dy });
+            if (!s) { dx /= 2; dy /= 2; }
+        }
+        if (!s) break;
+        await page.mouse.move(s.x, s.y);
+        await page.mouse.down();
+        await page.mouse.move(s.x + dx, s.y + dy, { steps: 10 });
+        await page.mouse.up();
+        await page.waitForTimeout(300);
+        x += dx;
+        y += dy;
+    }
+    return { x, y };
+}
+
+/** A point of the node's box (where(box)) that hits the node, panning the canvas first if it does not. */
+async function nodePoint(page: Page, id: string, where: (b: { x: number; y: number; width: number; height: number }) => { x: number; y: number }): Promise<{ sel: string; x: number; y: number }> {
+    const sel = await nodeOf(page, id);
+    if (!(await page.locator(sel).count())) throw new Error(`setup missing: no node for ${id}`);
+    let b = await page.locator(sel).first().boundingBox();
+    if (!b) throw new Error(`no node box for ${id}`);
+    let p = where(b);
+    if (await hits(page, sel, p.x, p.y)) return { sel, ...p };
+    await panTo(page, p.x, p.y);
+    b = await page.locator(sel).first().boundingBox();
+    if (!b) throw new Error(`no node box for ${id}`);
+    p = where(b);
+    if (!(await hits(page, sel, p.x, p.y))) {
+        const top = await page.evaluate((a: { x: number; y: number }) => {
+            const el = document.elementFromPoint(a.x, a.y);
+            return el ? `${el.tagName}.${String((el as any).className?.baseVal ?? el.className).slice(0, 60)}` : 'nothing';
+        }, p);
+        throw new Error(`setup missing: the node of ${id} cannot be hit at ${Math.round(p.x)},${Math.round(p.y)} even after panning (on top: ${top})`);
+    }
+    return { sel, ...p };
+}
+
+async function nodeMenu(page: Page, id: string): Promise<string[]> {
+    await closeMenus(page);
+    // Near the top-left corner (the node's header): a level node's centre may be covered by its clabjects' nodes.
+    const p = await nodePoint(page, id, (b) => ({ x: b.x + 12, y: b.y + 8 }));
+    await page.mouse.click(p.x, p.y, { button: 'right' });
+    await waitUntil(page, () => document.querySelectorAll('.context-menu .context-menu__item').length > 0, undefined, 5000);
+    return page.evaluate(() => [...document.querySelectorAll('.context-menu .context-menu__item')].map((e) => (e.textContent || '').trim()).filter(Boolean));
+}
+
+async function menuChoose(page: Page, label: string): Promise<void> {
+    const ok = await page.evaluate((l: string) => {
+        const it = [...document.querySelectorAll('.context-menu .context-menu__item')].find((e) => (e.textContent || '').trim() === l) as HTMLElement | undefined;
+        if (!it) return false;
+        it.click();
+        return true;
+    }, label);
+    if (!ok) throw new Error(`no menu item ${label}`);
+}
+
+/** Selects a node with a click near its bottom edge (away from the name editor); Shift adds to the selection.
+ *  The point must hit the node (panning first if needed); a node off screen or under the minimap is setup missing. */
+async function pickNode(page: Page, id: string, shift = false): Promise<void> {
+    // A menu left open (its backdrop covers the canvas) would take the click. Only menu items say that a menu is open
+    // (as in nodeMenu); closeMenus (Escape, a click on the column) would clear a selection being built, so it runs only then.
+    if (await page.locator('.context-menu .context-menu__item').count()) await closeMenus(page);
+    const p = await nodePoint(page, id, (b) => ({ x: b.x + b.width / 2, y: b.y + b.height - 6 }));
+    if (shift) await page.keyboard.down('Shift');
+    await page.mouse.click(p.x, p.y);
+    if (shift) await page.keyboard.up('Shift');
+    await page.waitForTimeout(400);
+}
+
+/** A screen point on the edge that hits the edge: the path is sampled from its midpoint outwards. When no sample hits
+ *  (the edge off screen, or under the minimap: the engineer's run of 2026-12-02 clicked {985, 721.5}, under it), the
+ *  canvas is panned to bring the midpoint to the pane's centre and the path is sampled again. Null when the edge has
+ *  no path on the canvas. */
+async function edgePointOf(page: Page, id: string): Promise<{ x: number; y: number } | null> {
+    const sample = () => page.evaluate((sel: string) => {
+        const p = (document.querySelector(`${sel} path[stroke="transparent"]`) ?? document.querySelector(`${sel} path[d]`)) as SVGPathElement | null;
+        const m = p?.getScreenCTM();
+        if (!p || !m) return null;
+        const at = (f: number) => { const q = p.getPointAtLength(p.getTotalLength() * f); return { x: q.x * m.a + q.y * m.c + m.e, y: q.x * m.b + q.y * m.d + m.f }; };
+        for (const f of [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8]) {
+            const q = at(f);
+            if (document.elementFromPoint(q.x, q.y)?.closest(sel)) return { hit: true, ...q };
+        }
+        return { hit: false, ...at(0.5) };
+    }, EDGE(id));
+    let s = await sample();
+    if (!s) return null;
+    if (s.hit) return { x: s.x, y: s.y };
+    await panTo(page, s.x, s.y);
+    s = await sample();
+    if (!s) return null;
+    if (!s.hit) throw new Error(`setup missing: edge ${id} cannot be hit even after panning`);
+    return { x: s.x, y: s.y };
+}
+
+/** The id of a stored edge between the vertices of a and b (either direction). */
+async function edgeBetween(page: Page, a: string, b: string): Promise<string | null> {
+    return page.evaluate((xs: string[]) => {
+        const idl = (window as any).store.getState().idlookup as Record<string, any>;
+        const e = Object.values(idl).find((d: any) => d && typeof d.start === 'string' && typeof d.end === 'string'
+            && [idl[d.start]?.model, idl[d.end]?.model].sort().join('|') === [...xs].sort().join('|')) as any;
+        return e?.id ?? null;
+    }, [a, b]);
+}
+
+/** Jjodel's store selection (`_lastSelected.modelElement`, coordinator answer 3 / C17; shape { node, view,
+ *  modelElement } measured 2026-12-02 on :3075). A right-click on a node alone does not change it (measured). */
+const lastSelected = (page: Page): Promise<string | null> => page.evaluate(() => (window as any).store.getState()._lastSelected?.modelElement ?? null);
+
+/** Setup hygiene: a ConfirmDialog left open by an earlier failed check would cover the canvas. Cancels it and says so. */
+async function clearDialog(page: Page): Promise<boolean> {
+    if (!(await page.locator('.confirm-dialog').count())) return false;
+    await page.locator('.confirm-dialog button', { hasText: /^\s*Cancel\s*$/ }).first().click();
+    await waitUntil(page, () => !document.querySelector('.confirm-dialog'), undefined, 5000);
+    return true;
+}
+
+const dialogUp = (page: Page, timeout = 5000) => waitUntil(page, () => !!document.querySelector('.confirm-dialog'), undefined, timeout);
+async function dialogText(page: Page): Promise<{ title: string; message: string; buttons: string[] } | null> {
+    return page.evaluate(() => {
+        const d = document.querySelector('.confirm-dialog');
+        if (!d) return null;
+        return {
+            title: (d.querySelector('.confirm-dialog-title')?.textContent || '').trim(),
+            message: (d.querySelector('.confirm-dialog-message')?.textContent || '').trim(),
+            buttons: [...d.querySelectorAll('button')].map((b) => (b.textContent || '').trim()),
+        };
+    });
+}
+async function dialogPress(page: Page, label: 'Confirm' | 'Cancel'): Promise<void> {
+    await page.locator('.confirm-dialog button', { hasText: new RegExp(`^\\s*${label}\\s*$`) }).first().click();
+    await waitUntil(page, () => !document.querySelector('.confirm-dialog'), undefined, 5000);
+}
+
+async function task19(page: Page): Promise<void> {
+    for (const k of Object.keys(I)) delete I[k];
+
+    // Setup: a third MLM project with BC1's clabjects through the shell (all S5 functions are in by Task 19).
+    await step('T19 setup: BC1 through the shell (Bicycle, Component, O1-O3, FrameMaterial, RacingBike, RacingFrame (+material), ChallengerA2XL, RocketA1XL (weight 920.0), Bike134123, Frame134123 (s134123)) and Lonely (no instances) on O0', async () => {
+        const pid = await newMlmProject(page, `S5_T19_${Date.now()}`);
+        if (!pid) return [false, 'project not created or not opened'];
+        const ids = await page.evaluate(async () => {
+            const w = window as any;
+            const idl = w.store.getState().idlookup;
+            const p = idl[w.LProject.getProject().id];
+            const deep = (p?.models ?? []).find((m: string) => idl[m]?._state?.mlm?.role === 'deepModel');
+            const mod = await import('/src/redux/selectors/selectors.ts');
+            const S = (mod as any).default ?? (mod as any).Selectors;
+            const prim = (n: string) => w.LPointerTargetable.from(S.getPrimitiveType(n)).id as string;
+            return { deep, EDouble: prim('EDouble'), EString: prim('EString') };
+        });
+        Object.assign(I, Object.fromEntries(Object.entries(ids).filter(([, v]) => !!v)));
+        const o0 = levelNamed(await read(page), 'O0');
+        if (o0) I.O0 = o0.id;
+        await recordAlerts(page);
+        const go = async (url: string, name: string, args: unknown[], key?: string): Promise<void> => {
+            await click(page);
+            const r = await call(page, url, name, args);
+            await settled(page);
+            if (r.threw || r.ret?.ok === false) throw new Error(`${name} ${key ?? ''}: ${JSON.stringify(r)}`);
+            if (key && r.ret?.created?.[0]) I[key] = r.ret.created[0];
+        };
+        const P = (s: number, e: number, d: number) => ({ start: s, end: e, depth: d });
+        await go(ED, 'createTopClabject', [need('deep'), { levelId: need('O0'), name: 'Bicycle', pot: P(1, 1, 3) }], 'Bicycle');
+        await go(ED, 'createTopClabject', [need('deep'), { levelId: need('O0'), name: 'Component', pot: P(1, 1, 3) }], 'Component');
+        await go(ED, 'createTopClabject', [need('deep'), { levelId: need('O0'), name: 'Lonely', pot: P(1, 1, 1) }], 'Lonely');
+        await go(EX, 'executeAddAttribute', [need('deep'), { ownerId: need('Lonely'), name: 'note', dataType: need('EString'), pot: P(1, 1, 1) }], 'Lonely.note');
+        for (const [from, name] of [['O0', 'O1'], ['O1', 'O2'], ['O2', 'O3']]) await go(EX, 'executeAddLevel', [need('deep'), { typeModelId: need(from) }], name);
+        await go(ED, 'addEnumeration', [need('deep'), { levelId: need('O0'), name: 'FrameMaterial', literals: ['steel', 'aluminum', 'carbon'] }], 'FrameMaterial');
+        await go(EX, 'executeAddAttribute', [need('deep'), { ownerId: need('Component'), name: 'weight', dataType: need('EDouble'), pot: P(1, 1, 2) }]);
+        await go(EX, 'executeAddAttribute', [need('deep'), { ownerId: need('Component'), name: 'serialNumber', dataType: need('EString'), pot: P(1, 1, 3) }]);
+        await go(EX, 'executeInstantiate', [need('deep'), { typeId: need('Bicycle'), targetModelId: need('O1'), name: 'RacingBike' }], 'RacingBike');
+        await go(EX, 'executeInstantiate', [need('deep'), { typeId: need('Component'), targetModelId: need('O1'), name: 'RacingFrame' }], 'RacingFrame');
+        await go(EX, 'executeAddAttribute', [need('deep'), { ownerId: need('RacingFrame'), name: 'material', dataType: need('FrameMaterial'), pot: P(1, 1, 1) }], 'RacingFrame.material');
+        await go(EX, 'executeInstantiate', [need('deep'), { typeId: need('RacingFrame'), targetModelId: need('O2'), name: 'RocketA1XL' }], 'RocketA1XL');
+        await go(EX, 'executeInstantiate', [need('deep'), { typeId: need('RacingBike'), targetModelId: need('O2'), name: 'ChallengerA2XL' }], 'ChallengerA2XL');
+        await go(EX, 'executeInstantiate', [need('deep'), { typeId: need('RocketA1XL'), targetModelId: need('O3'), name: 'Frame134123', values: { serialNumber: 's134123' } }], 'Frame134123');
+        await go(EX, 'executeInstantiate', [need('deep'), { typeId: need('ChallengerA2XL'), targetModelId: need('O3'), name: 'Bike134123' }], 'Bike134123');
+        const els = await read(page);
+        const ra = els[need('RocketA1XL')];
+        const w = fieldsOf(els, ra).find((f) => f.name === 'weight');
+        const m = fieldsOf(els, ra).find((f) => f.name === 'material');
+        if (w) I['RocketA1XL.weight'] = w.id;
+        if (m) I['RocketA1XL.material'] = m.id;
+        await go(ED, 'setValue', [need('RocketA1XL.weight'), '920.0']);
+        await relayout(page);
+        const sels = [await nodeOf(page, need('RacingFrame')), await nodeOf(page, need('O0')), await nodeOf(page, need('Lonely'))];
+        const nodes = await page.evaluate((a: string[]) => a.map((x) => !!document.querySelector(x)), sels);
+        return [nodes.every(Boolean), JSON.stringify({ nodes, ids: I })];
+    });
+
+    // Statement 44 (FR-11.1).
+    await step('S44 FR-11.1 the MLM tab has no palette and no Duplicate button (its toolbar is there), and Ctrl/Cmd+C then V on a node proven selected adds no node and no object', async () => {
+        const t = await page.evaluate((tab: string) => ({
+            palette: document.querySelectorAll(`${tab} .editor-v2-palette`).length,
+            duplicate: document.querySelectorAll(`${tab} button[title="Duplicate selected"]`).length,
+            autoLayout: document.querySelectorAll(`${tab} button[title="Auto layout"]`).length,
+        }), TAB);
+        await page.keyboard.press('Escape');
+        await pickNode(page, need('RacingBike'));
+        const selected = await page.locator(`${TAB} .react-flow__node.selected`).count();
+        const b = await stateOf(page, []);
+        const nodesB = await page.locator(`${TAB} .react-flow__node`).count();
+        await page.keyboard.press(`${MOD}+c`);
+        await page.waitForTimeout(400);
+        await page.keyboard.press(`${MOD}+v`);
+        await page.waitForTimeout(2500);
+        const a = await stateOf(page, []);
+        const nodesA = await page.locator(`${TAB} .react-flow__node`).count();
+        return [t.palette === 0 && t.duplicate === 0 && t.autoLayout === 1 && selected === 1 && nodesA === nodesB && a.snap.objs === b.snap.objs && a.sig === b.sig,
+            JSON.stringify({ t, selected, nodes: `${nodesB} -> ${nodesA}`, objs: `${b.snap.objs} -> ${a.snap.objs}` })];
+    });
+
+    // Statements 45 and 46.
+    await step('S45 a clabject node\'s menu is exactly "Instantiate…", "Add attribute…", "Delete (with instances)…" (no Add child, no Duplicate)', async () => {
+        const menu = await nodeMenu(page, need('RacingBike'));
+        await page.keyboard.press('Escape');
+        return [eq(menu, ['Instantiate…', 'Add attribute…', DELETE_ITEM]), JSON.stringify(menu)];
+    });
+    await step('S46 a level node\'s menu is only "Delete (with instances)…"', async () => {
+        const menu = await nodeMenu(page, need('O1'));
+        await page.keyboard.press('Escape');
+        return [eq(menu, [DELETE_ITEM]), JSON.stringify(menu)];
+    });
+
+    // Statement 47. "Selected" is Jjodel's store selection (_lastSelected.modelElement; C17), not the node's CSS class.
+    await step('S47 "Instantiate…" and "Add attribute…" make RacingBike the store selection (_lastSelected, from Lonely before) and create nothing (until S6)', async () => {
+        const out: unknown[] = [];
+        const s47 = (x: string | null) => x === need('RacingBike');
+        for (const label of ['Instantiate…', 'Add attribute…']) {
+            await closeMenus(page);
+            await click(page);
+            // Another clabject is selected first, so only the menu action can make RacingBike the selection.
+            await pickNode(page, need('Lonely'));
+            const pre = await lastSelected(page);
+            if (pre !== need('Lonely')) throw new Error(`setup missing: Lonely is not the store selection before the menu (${pre})`);
+            if (label === 'Instantiate…') control('negative control (P12): the statement-47 predicate accepts the store selection before the menu action (Lonely)', s47(pre));
+            const b = await stateOf(page, []);
+            await nodeMenu(page, need('RacingBike'));
+            await menuChoose(page, label);
+            await page.waitForTimeout(800);
+            const sel = await lastSelected(page);
+            const a = await stateOf(page, []);
+            out.push({ label, pre, sel, objs: `${b.snap.objs} -> ${a.snap.objs}`, sigSame: a.sig === b.sig });
+            if (!s47(sel) || !sameCounts(a.snap, b.snap) || a.sig !== b.sig) return [false, JSON.stringify(out)];
+        }
+        return [true, JSON.stringify(out)];
+    });
+
+    // Statement 61 at the shell: one attribute with instance fields; no confirmation; one undo group.
+    await step('S61 deleteWithCascade([RacingFrame.material]) at the shell: ok; confirm is not called (no clabject beyond the requested ones goes); the attribute and RocketA1XL.material are gone; exactly one undo entry; one Undo restores both', async () => {
+        const ids = [need('RacingFrame.material'), need('RocketA1XL.material')];
+        await click(page);
+        const b = await stateOf(page, ids);
+        const r = await page.evaluate(async (a: any) => {
+            const w = window as any;
+            w.__s5confirms = [];
+            try {
+                const ed = await import(a.ed);
+                return await ed.deleteWithCascade(a.deep, [a.id], async (s: unknown, names: string[]) => { w.__s5confirms.push({ s, names }); return true; });
+            } catch (e) { return { threw: String((e as Error)?.message ?? e).split('\n')[0] }; }
+        }, { ed: ED, deep: need('deep'), id: ids[0] });
+        const g = await gone(page, ids);
+        const a = await stateOf(page, ids);
+        const confirms = await page.evaluate(() => (window as any).__s5confirms.length);
+        await undo(page);
+        const back = await waitUntil(page, (xs: string[]) => xs.every((x) => !!(window as any).store.getState().idlookup[x]), ids, 20000);
+        const u = await stateOf(page, ids);
+        return [r?.ok === true && confirms === 0 && g && a.snap.hist === b.snap.hist + 1 && back && eq(u.els, b.els),
+            JSON.stringify({ r, confirms, g, hist: `${b.snap.hist} -> ${a.snap.hist}`, back })];
+    });
+
+    // Statements 51 and 54 at the shell: the names given to confirm, and Cancel.
+    await step('S51+S54 deleteWithCascade([RacingFrame]) at the shell with confirm answering false: confirm called once with [RocketA1XL, Frame134123] (by level, then name); result exactly { ok: false, stage: plan, message: "Delete cancelled." }; nothing changed, no undo entry', async () => {
+        const watch = [need('RacingFrame'), need('RocketA1XL'), need('Frame134123')];
+        await click(page);
+        const b = await stateOf(page, watch);
+        const r = await page.evaluate(async (a: any) => {
+            const w = window as any;
+            w.__s5confirms = [];
+            try {
+                const ed = await import(a.ed);
+                return await ed.deleteWithCascade(a.deep, [a.id], async (s: unknown, names: string[]) => { w.__s5confirms.push({ s, names: [...names] }); return false; });
+            } catch (e) { return { threw: String((e as Error)?.message ?? e).split('\n')[0] }; }
+        }, { ed: ED, deep: need('deep'), id: need('RacingFrame') });
+        const a = await stateOf(page, watch);
+        const confirms = await page.evaluate(() => (window as any).__s5confirms);
+        return [eq(r, { ok: false, stage: 'plan', message: 'Delete cancelled.' }) && confirms.length === 1 && eq(confirms[0].names, ['RocketA1XL', 'Frame134123'])
+            && sameCounts(a.snap, b.snap) && a.snap.hist === b.snap.hist && a.sig === b.sig, JSON.stringify({ r, confirms, before: b.snap, after: a.snap })];
+    });
+
+    // Statements 18, 18a, 18b with deleteWithCascade: a delete waiting in its confirmation holds the lock.
+    await step('S18 while deleteWithCascade waits for its confirmation, executeAddLevel, createTopClabject and a second deleteWithCascade return exactly the BUSY refusal (the second confirm is never called)', async () => {
+        const r = await page.evaluate(async (a: any) => {
+            const w = window as any;
+            try {
+                const ed = await import(a.ed);
+                const ex = await import(a.ex);
+                let release!: (v: boolean) => void;
+                const gate = new Promise<boolean>((res) => { release = res; });
+                w.__s5second = 0;
+                w.__s5held = { release, p: ed.deleteWithCascade(a.deep, [a.rf], () => gate) };
+                await new Promise((res) => setTimeout(res, 300));
+                const during = ex.isExecuting();
+                const r2 = await Promise.all([
+                    ex.executeAddLevel(a.deep, { typeModelId: a.o0, name: 'Busy_L19' }),
+                    ed.createTopClabject(a.deep, { levelId: a.o0, name: 'BusyTop19' }),
+                    ed.deleteWithCascade(a.deep, [a.lonely], async () => { w.__s5second++; return true; }),
+                ]);
+                return { during, r2, second: w.__s5second };
+            } catch (e) { return { threw: String((e as Error)?.message ?? e).split('\n')[0] }; }
+        }, { ed: ED, ex: EX, deep: need('deep'), rf: need('RacingFrame'), o0: need('O0'), lonely: need('Lonely') });
+        const x = r as any;
+        return [!x.threw && x.during === true && x.r2.length === 3 && x.r2.every((y: unknown) => eq(y, BUSY)) && x.second === 0, JSON.stringify(r)];
+    });
+    await step('S18a while that delete waits, setValue(RocketA1XL.weight, "busy") changes nothing and shows U.alert(\'w\', BUSY)', async () => {
+        const w = need('RocketA1XL.weight');
+        const nB = warned(await alerts(page), BUSY.message);
+        const r = await call(page, ED, 'setValue', [w, 'busy']);
+        await page.waitForTimeout(800);
+        const v = (await read(page))[w]?.value;
+        const nA = warned(await alerts(page), BUSY.message);
+        return [!r.threw && v === '920.0' && nA - nB === 1, JSON.stringify({ r, v, alerts: `${nB} -> ${nA}` })];
+    });
+    await step('S18b while that delete waits, Delete on the Lonely node in the MLM tab deletes nothing and shows U.alert(\'w\', BUSY); releasing the first with Cancel leaves the model unchanged', async () => {
+        const watch = [need('Lonely'), need('Lonely.note'), need('RacingFrame')];
+        const b = await stateOf(page, watch);
+        const nB = warned(await alerts(page), BUSY.message);
+        await page.keyboard.press('Escape');
+        await pickNode(page, need('Lonely'));
+        await page.keyboard.press('Delete');
+        await page.waitForTimeout(1500);
+        const nA = warned(await alerts(page), BUSY.message);
+        const dialog = await page.locator('.confirm-dialog').count();
+        const first = await page.evaluate(async () => { const h = (window as any).__s5held; h.release(false); return await h.p; });
+        const a = await stateOf(page, watch);
+        return [nA - nB === 1 && dialog === 0 && eq(first, { ok: false, stage: 'plan', message: 'Delete cancelled.' }) && sameCounts(a.snap, b.snap) && a.sig === b.sig,
+            JSON.stringify({ alerts: `${nB} -> ${nA}`, dialog, first })];
+    });
+
+    // Statement 49 (FR-5.2), with 63.
+    await step('S49+S63 FR-5.2 "Delete (with instances)…" on Frame134123: no dialog; it and its serialNumber slot are gone; no vertex or edge of theirs remains; one Undo restores both with the value s134123', async () => {
+        const fr = need('Frame134123');
+        const before = await read(page);
+        const ids = closure(before, [fr]);
+        await click(page);
+        const b = await stateOf(page, ids);
+        await nodeMenu(page, fr);
+        await menuChoose(page, DELETE_ITEM);
+        const dialog = await dialogUp(page, 1500);
+        const g = await gone(page, ids);
+        const a = await stateOf(page, ids);
+        const left = await leftovers(page, ids);
+        await undo(page);
+        const back = await waitUntil(page, (xs: string[]) => xs.every((x) => !!(window as any).store.getState().idlookup[x]), ids, 20000);
+        const u = await stateOf(page, ids);
+        const sn = fieldsOf(await read(page), (await read(page))[fr]).find((f) => f.name === 'serialNumber');
+        return [!dialog && ids.length === 2 && g && left.vertices === 0 && left.edges === 0 && back && eq(u.els, b.els) && sn?.value === 's134123',
+            JSON.stringify({ dialog, ids, g, left, counts: { before: b.snap, after: a.snap }, back })];
+    });
+
+    // Statement 50 (FR-5.2).
+    await step('S50 FR-5.2 Delete key on the node of a clabject without instances (Lonely): it goes with its field, no dialog; Ctrl+Z restores it', async () => {
+        const ids = [need('Lonely'), need('Lonely.note')];
+        await click(page);
+        const b = await stateOf(page, ids);
+        await page.keyboard.press('Escape');
+        await pickNode(page, need('Lonely'));
+        await page.keyboard.press('Delete');
+        const dialog = await dialogUp(page, 1500);
+        const g = await gone(page, ids);
+        const left = await leftovers(page, ids);
+        await undo(page);
+        const back = await waitUntil(page, (xs: string[]) => xs.every((x) => !!(window as any).store.getState().idlookup[x]), ids, 20000);
+        const u = await stateOf(page, ids);
+        return [!dialog && g && left.vertices === 0 && back && eq(u.els, b.els), JSON.stringify({ dialog, g, left, back })];
+    });
+
+    // Statements 51, 54, 52, 53, 63, 63a: RacingFrame through the node menu.
+    let rfIds: string[] = [];
+    let rfBefore: { snap: Snap; sig: string; els: Record<string, unknown> } | null = null;
+    let edgesBefore = -1;
+    /** Set by S52 only when the delete happened; S53 checks the Undo of that delete and nothing else. */
+    let rfDeleted = false;
+    await step('S51 FR-5.3 "Delete (with instances)…" on RacingFrame shows the ConfirmDialog with "Confirm" and "Cancel", naming RocketA1XL and Frame134123 and stating 2 other clabjects', async () => {
+        await relayout(page);
+        rfIds = closure(await read(page), [need('RacingFrame'), need('RocketA1XL'), need('Frame134123')]);
+        await click(page);
+        rfBefore = await stateOf(page, rfIds);
+        edgesBefore = await page.locator(`${TAB} .react-flow__edge`).count();
+        await nodeMenu(page, need('RacingFrame'));
+        await menuChoose(page, DELETE_ITEM);
+        const up = await dialogUp(page);
+        const d = await dialogText(page);
+        const fr53 = (x: { message: string; buttons: string[] } | null) => !!x && x.buttons.includes('Confirm') && x.buttons.includes('Cancel')
+            && x.message.includes('RocketA1XL') && x.message.includes('Frame134123') && /\b2 other clabjects\b/.test(x.message);
+        // Negative control (P12): the predicate must reject a dialog that names only RocketA1XL.
+        control('negative control (P12): the statement-51 predicate accepts a dialog naming only RocketA1XL (1 other clabject)',
+            fr53({ message: 'This also deletes 1 other clabject: RocketA1XL. One Undo restores everything.', buttons: ['Cancel', 'Confirm'] }));
+        return [up && fr53(d), JSON.stringify(d)];
+    });
+    await step('S54 FR-5.3 "Cancel": the model is unchanged and no undo entry is added', async () => {
+        if (!rfBefore) throw new Error('setup missing: S51 state');
+        if (!(await page.locator('.confirm-dialog').count())) throw new Error('setup missing: the dialog of S51');
+        await dialogPress(page, 'Cancel');
+        const a = await stateOf(page, rfIds);
+        return [sameCounts(a.snap, rfBefore.snap) && a.snap.hist === rfBefore.snap.hist && a.sig === rfBefore.sig, JSON.stringify({ before: rfBefore.snap, after: a.snap })];
+    });
+    await step('S52+S63 FR-5.3 again, "Confirm": RacingFrame, RocketA1XL, Frame134123 and all their fields are gone, with every vertex and edge touching them; one undo entry', async () => {
+        if (!rfBefore) throw new Error('setup missing: S51 state');
+        await click(page);
+        const b = await stateOf(page, rfIds);
+        await nodeMenu(page, need('RacingFrame'));
+        await menuChoose(page, DELETE_ITEM);
+        if (!(await dialogUp(page))) return [false, 'no dialog'];
+        await dialogPress(page, 'Confirm');
+        const g = await gone(page, rfIds);
+        const a = await stateOf(page, rfIds);
+        const left = await leftovers(page, rfIds);
+        const edgesA = await page.locator(`${TAB} .react-flow__edge`).count();
+        rfDeleted = g;
+        // RacingFrame + weight, serialNumber, material; RocketA1XL + the same three; Frame134123 + serialNumber.
+        return [rfIds.length === 4 + 4 + 2 && g && left.vertices === 0 && left.edges === 0 && edgesA < edgesBefore && a.snap.hist === b.snap.hist + 1,
+            JSON.stringify({ deleted: rfIds.length, g, left, edges: `${edgesBefore} -> ${edgesA}`, counts: { before: b.snap, after: a.snap } })];
+    });
+    await step('S53+S63a FR-5.3 one Undo: RacingFrame, RocketA1XL, Frame134123 and all their fields are back with their types and values; the canvas shows as many edges as before', async () => {
+        if (!rfBefore) throw new Error('setup missing: S51 state');
+        if (!rfDeleted) throw new Error('setup missing: the delete of S52 did not happen, so there is nothing to undo');
+        await undo(page);
+        const back = await waitUntil(page, (xs: string[]) => xs.every((x) => !!(window as any).store.getState().idlookup[x]), rfIds, 20000);
+        const u = await stateOf(page, rfIds);
+        const edges = await waitUntil(page, (a: any) => document.querySelectorAll(`${a.tab} .react-flow__edge`).length === a.n, { tab: TAB, n: edgesBefore }, 20000);
+        // Objects and slots are compared; vertices are not a criterion of statement 53 (positions are not either, G-Q10).
+        return [back && eq(u.els, rfBefore.els) && u.snap.objs === rfBefore.snap.objs && u.snap.vals === rfBefore.snap.vals && edges,
+            JSON.stringify({ back, edges, before: rfBefore.snap, after: u.snap })];
+    });
+
+    // Statements 55 and 56: RacingFrame plus the edge between RacingBike and Bicycle (both stay).
+    let keepEdge: string | null = null;
+    const mixedSelect = async () => {
+        await relayout(page);
+        keepEdge = await edgeBetween(page, need('RacingBike'), need('Bicycle'));
+        if (!keepEdge) throw new Error('setup missing: no stored edge between RacingBike and Bicycle');
+        await page.keyboard.press('Escape');
+        const pt = await edgePointOf(page, keepEdge);
+        if (!pt) throw new Error(`setup missing: edge ${keepEdge} not on the canvas`);
+        await page.mouse.click(pt.x, pt.y);
+        await page.waitForTimeout(400);
+        await pickNode(page, need('RacingFrame'), true);
+        return page.evaluate((a: string[]) => ({
+            nodes: [...document.querySelectorAll(`${a[0]} .react-flow__node.selected`)].map((e) => e.getAttribute('data-id')),
+            edges: [...document.querySelectorAll(`${a[0]} .react-flow__edge.selected`)].map((e) => e.getAttribute('data-id')),
+        }), [TAB]);
+    };
+    {
+        let note = { before: -1, after: -1 };
+        await step('S55 FR-5.3 mixed selection RacingFrame + the RacingBike-Bicycle edge, Delete, Confirm: one dialog; the cascade goes with its edges; the selected edge between survivors stays; one undo entry; one Undo restores', async () => {
+            // The undo flags are already up (raised by the clicks of the setup); the selection clicks are real gestures too.
+            const used = await mixedSelect();
+            const b = await stateOf(page, rfIds);
+            note.before = noted(await alerts(page));
+            await page.keyboard.press('Delete');
+            if (!(await dialogUp(page))) return [false, JSON.stringify({ used, why: 'no dialog' })];
+            await dialogPress(page, 'Confirm');
+            const g = await gone(page, rfIds);
+            const a = await stateOf(page, rfIds);
+            const edgeStays = await page.evaluate((x: string) => !!(window as any).store.getState().idlookup[x], keepEdge!);
+            const left = await leftovers(page, rfIds);
+            await page.waitForTimeout(800);
+            note.after = noted(await alerts(page));
+            const dialogs = await page.locator('.confirm-dialog').count();
+            await undo(page);
+            const back = await waitUntil(page, (xs: string[]) => xs.every((x) => !!(window as any).store.getState().idlookup[x]), rfIds, 20000);
+            return [used.nodes.length === 1 && used.edges.length === 1 && used.edges[0] === keepEdge && g && edgeStays && left.vertices === 0 && left.edges === 0
+                && a.snap.hist === b.snap.hist + 1 && dialogs === 0 && back, JSON.stringify({ used, g, edgeStays, left, hist: `${b.snap.hist} -> ${a.snap.hist}`, back })];
+        });
+        await step('S56 FR-5.3 after that delete ran with a selected edge staying, the note was shown once with U.alert(\'i\', EDGE_NOTE)', async () =>
+            [note.before >= 0 && note.after - note.before === 1, JSON.stringify(note)]);
+    }
+    await step('S56 FR-5.3 the same mixed selection, Delete, Cancel: nothing changes and the note is not shown', async () => {
+        const used = await mixedSelect();
+        const b = await stateOf(page, rfIds);
+        const n0 = noted(await alerts(page));
+        await page.keyboard.press('Delete');
+        if (!(await dialogUp(page))) return [false, JSON.stringify({ used, why: 'no dialog' })];
+        await dialogPress(page, 'Cancel');
+        await page.waitForTimeout(1200);
+        const a = await stateOf(page, rfIds);
+        const n1 = noted(await alerts(page));
+        return [used.nodes.length === 1 && used.edges.length === 1 && n1 === n0 && sameCounts(a.snap, b.snap) && a.sig === b.sig, JSON.stringify({ used, note: `${n0} -> ${n1}` })];
+    });
+
+    // Statement 57: edges only, Delete key and the edge menu.
+    // The edge point is one that hits the edge (edgePointOf samples the path and pans; the midpoint can lie under the
+    // minimap), and a dialog left open by an earlier failed check is cancelled first, so the two checks stand alone.
+    await step('S57 FR-5.3 the RacingBike-Bicycle edge alone, Delete key: nothing is deleted and U.alert(\'i\', EDGE_NOTE) is shown with that exact text', async () => {
+        await clearDialog(page);
+        await relayout(page);
+        const e = await edgeBetween(page, need('RacingBike'), need('Bicycle'));
+        if (!e) throw new Error('setup missing: no stored edge between RacingBike and Bicycle');
+        await page.keyboard.press('Escape');
+        const pt = await edgePointOf(page, e);
+        if (!pt) throw new Error(`setup missing: edge ${e} not on the canvas`);
+        await page.mouse.click(pt.x, pt.y);
+        await page.waitForTimeout(400);
+        const sel = await page.evaluate((t: string) => ({ n: document.querySelectorAll(`${t} .react-flow__node.selected`).length, e: document.querySelectorAll(`${t} .react-flow__edge.selected`).length }), TAB);
+        const b = await stateOf(page, [need('RacingBike')]);
+        const n0 = noted(await alerts(page));
+        await page.keyboard.press('Delete');
+        await page.waitForTimeout(1500);
+        const a = await stateOf(page, [need('RacingBike')]);
+        const n1 = noted(await alerts(page));
+        const stays = await page.evaluate((x: string) => !!(window as any).store.getState().idlookup[x], e);
+        return [sel.n === 0 && sel.e === 1 && stays && n1 - n0 === 1 && sameCounts(a.snap, b.snap) && a.sig === b.sig, JSON.stringify({ sel, stays, note: `${n0} -> ${n1}` })];
+    });
+    await step('S57 FR-5.3 the edge\'s own menu, its delete item: nothing is deleted and U.alert(\'i\', EDGE_NOTE) is shown', async () => {
+        const e = await edgeBetween(page, need('RacingBike'), need('Bicycle'));
+        if (!e) throw new Error('setup missing: no stored edge between RacingBike and Bicycle');
+        await clearDialog(page);
+        await closeMenus(page);
+        const pt = await edgePointOf(page, e);
+        if (!pt) throw new Error(`setup missing: edge ${e} not on the canvas`);
+        await page.mouse.click(pt.x, pt.y, { button: 'right' });
+        await waitUntil(page, () => document.querySelectorAll('.context-menu .context-menu__item').length > 0, undefined, 5000);
+        const menu = await page.evaluate(() => [...document.querySelectorAll('.context-menu .context-menu__item')].map((x) => (x.textContent || '').trim()).filter(Boolean));
+        // The node menu's item is excluded: a right-click that hit a node instead of the edge must not count.
+        const del = menu.find((l) => /^Delete\b/.test(l) && l !== DELETE_ITEM);
+        if (!del) return [false, JSON.stringify({ menu, why: 'no delete item in the edge menu' })];
+        const b = await stateOf(page, [need('RacingBike')]);
+        const n0 = noted(await alerts(page));
+        await menuChoose(page, del);
+        await page.waitForTimeout(1500);
+        const a = await stateOf(page, [need('RacingBike')]);
+        const n1 = noted(await alerts(page));
+        const stays = await page.evaluate((x: string) => !!(window as any).store.getState().idlookup[x], e);
+        return [stays && n1 - n0 === 1 && sameCounts(a.snap, b.snap) && a.sig === b.sig, JSON.stringify({ menu, chose: del, stays, note: `${n0} -> ${n1}` })];
+    });
+
+    // Statements 58 and 59.
+    await step('S58+S59 FR-5.3 "Delete (with instances)…" on O0 (O1 is typed by it): refused; a warning U.alert with the planner\'s message; no dialog; nothing changes', async () => {
+        const all = Object.keys(await read(page));
+        await click(page);
+        const b = await stateOf(page, all);
+        const w0 = (await alerts(page)).filter((x) => x.priority === 'warning').length;
+        await nodeMenu(page, need('O0'));
+        await menuChoose(page, DELETE_ITEM);
+        const dialog = await dialogUp(page, 1500);
+        await page.waitForTimeout(800);
+        const ws = (await alerts(page)).filter((x) => x.priority === 'warning');
+        const a = await stateOf(page, all);
+        const msg = ws.at(-1)?.message ?? '';
+        return [!dialog && ws.length - w0 === 1 && msg.length > 0 && msg !== BUSY.message && sameCounts(a.snap, b.snap) && a.snap.hist === b.snap.hist && a.sig === b.sig,
+            JSON.stringify({ dialog, warning: msg, before: b.snap, after: a.snap })];
+    });
+
+    // Statement 60 and E1: a bottom level owning an enumerator; 60a's second half (no clabjects, no dialog).
+    // O4 is placed above the pane by Auto layout in some runs (no placement until S7): pickNode pans until its point
+    // hits the node, and fails as "setup missing" if it cannot.
+    await step('S60+S60a E1 FR-4.5 a bottom level O4 with no clabjects that owns an enumerator (Size): its node\'s Delete key deletes it without a dialog and the enumerator goes with it; one Undo restores both, Size again in O4\'s ownedEnumerations', async () => {
+        await clearDialog(page);
+        await click(page);
+        const r1 = await exec(page, 'executeAddLevel', [need('deep'), { typeModelId: need('O3') }]);
+        await settled(page);
+        if (!r1.ok || !r1.created?.length) return [false, JSON.stringify(r1)];
+        const o4 = r1.created[0];
+        I.O4 = o4;
+        await click(page);
+        const r2 = await call(page, ED, 'addEnumeration', [need('deep'), { levelId: o4, name: 'Size', literals: ['s', 'm'] }]);
+        await settled(page);
+        const en = r2.ret?.created?.[0];
+        if (!r2.ret?.ok || !en) return [false, JSON.stringify(r2)];
+        await relayout(page);
+        await click(page);
+        await page.keyboard.press('Escape');
+        await pickNode(page, o4);
+        // Taken after the selection click: a click that selects a node adds an undo entry of its own (measured
+        // 2026-12-02: history 21 -> 22 on a click on RacingBike's node), so "one undo entry" is counted from here.
+        const b = await stateOf(page, [o4]);
+        await page.keyboard.press('Delete');
+        const dialog = await dialogUp(page, 1500);
+        const g = await gone(page, [o4, en, ...(r2.ret.created as string[]).slice(1)]);
+        // Diagnostic only: which of O4, Size and Size's literals are still in idlookup, with their class.
+        const remaining = await page.evaluate((xs: string[]) => xs.filter((x) => !!(window as any).store.getState().idlookup[x])
+            .map((x) => `${x}:${(window as any).store.getState().idlookup[x].className}`), [o4, en, ...(r2.ret.created as string[]).slice(1)]);
+        const left = await leftovers(page, [o4]);
+        const a = await settled(page);
+        await undo(page);
+        const back = await waitUntil(page, (xs: string[]) => xs.every((x) => !!(window as any).store.getState().idlookup[x]), [o4, en], 20000);
+        await settled(page);
+        const owned = (await read(page))[o4]?.ownedEnumerations ?? [];
+        const lits = (await enumInfo(page, en)).literals;
+        return [!dialog && g && left.vertices === 0 && a.hist === b.snap.hist + 1 && back && owned.includes(en) && eq(lits, ['s', 'm']),
+            JSON.stringify({ dialog, g, remaining, left, hist: `${b.snap.hist} -> ${a.hist}`, back, owned, lits })];
+    });
+
+    // Statement 60a: a level with clabjects asks first. O3 is deletable only while no level is typed by it (statement
+    // 58), and S60's Undo brings O4 back, so O4 (or any other level typed by O3) is removed at the shell first: setup,
+    // so that this check does not depend on S60's outcome (coordinator answer 11).
+    await step('S60a FR-5.3 "Delete (with instances)…" on O3 (Frame134123, Bike134123) shows the ConfirmDialog naming both and stating 2 other clabjects; Cancel changes nothing', async () => {
+        await clearDialog(page);
+        const below = Object.values(await read(page)).filter((x) => x.cls === 'Model' && x.types.includes(need('O3'))).map((x) => x.id);
+        for (const id of below) {
+            await click(page);
+            const r = await page.evaluate(async (a: any) => {
+                try { return await (await import(a.ed)).deleteWithCascade(a.deep, [a.id], async () => true); } catch (e) { return { threw: String((e as Error)?.message ?? e).split('\n')[0] }; }
+            }, { ed: ED, deep: need('deep'), id });
+            await settled(page);
+            if (r?.ok !== true || !(await gone(page, [id]))) throw new Error(`setup missing: the level ${id} typed by O3 could not be removed: ${JSON.stringify(r)}`);
+        }
+        await relayout(page);
+        await click(page);
+        const b = await stateOf(page, []);
+        await nodeMenu(page, need('O3'));
+        await menuChoose(page, DELETE_ITEM);
+        const up = await dialogUp(page);
+        const d = await dialogText(page);
+        if (up) await dialogPress(page, 'Cancel');
+        const a = await stateOf(page, []);
+        return [up && !!d && d.message.includes('Frame134123') && d.message.includes('Bike134123') && /\b2 other clabjects\b/.test(d.message)
+            && sameCounts(a.snap, b.snap) && a.sig === b.sig, JSON.stringify(d)];
+    });
+}
+
 async function main(): Promise<number> {
     const { browser, page } = await launch();
     try {
@@ -1152,6 +1892,11 @@ async function main(): Promise<number> {
         await task18(page);
     } catch (e) {
         check('s5Instantiate ran to the end (Task 18 part)', false, e instanceof Error ? e.stack ?? e.message : String(e));
+    }
+    try {
+        await task19(page);
+    } catch (e) {
+        check('s5Instantiate ran to the end (Task 19 part)', false, e instanceof Error ? e.stack ?? e.message : String(e));
     } finally {
         await browser.close();
     }
