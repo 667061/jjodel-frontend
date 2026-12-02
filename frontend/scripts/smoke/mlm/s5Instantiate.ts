@@ -32,8 +32,8 @@
  * (document.elementFromPoint) and pan the canvas with drags on the empty pane when needed (05-test-recheck.md).
  *
  * Expected on the branch head once Tasks 17, 18, 19a and 19 are in: only PASS lines, five `CONTROL ok ...` lines and
- * `SUMMARY pass=90 fail=0 controls_ok=5 controls_broken=0`, exit 0 (Task 17: 33 checks, 2 controls; Task 18: 33
- * checks, 1 control; Task 19: 24 checks, 2 controls). On a tree without a task's module, that task's checks fail: exit 1.
+ * `SUMMARY pass=91 fail=0 controls_ok=5 controls_broken=0`, exit 0 (Task 17: 33 checks, 2 controls; Task 18: 34
+ * checks, 1 control, including the non-append setLiterals check of Elias's choice C21; Task 19: 24 checks, 2 controls). On a tree without a task's module, that task's checks fail: exit 1.
  *
  *   PROBE_URL=http://localhost:3075 MLM_BROWSER=msedge \
  *     node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/smoke/mlm/s5Instantiate.ts
@@ -1115,6 +1115,33 @@ async function task18(page: Page): Promise<void> {
             return [!r.threw && eq(ea, eb) && sameCounts(a, b) && nA - nB === 1, JSON.stringify({ r, literals: ea.literals, alerts: `${nB} -> ${nA}` })];
         });
     }
+
+    // Statement 35, non-append (QA finding; Elias C21): drop the first literal, then swap the remaining two.
+    await step('S35 FR-4.5 non-append setLiterals: [steel, aluminum, carbon] -> [aluminum, carbon] -> [carbon, aluminum], each read back from the store in that order, with no other literal record left under FrameMaterial', async () => {
+        const fm = need('FrameMaterial');
+        const stored = () => page.evaluate((x: string) => {
+            const idl = (window as any).store.getState().idlookup;
+            const listed = ((idl[x]?.literals ?? []) as string[]).map((l) => idl[l]?.name);
+            const records = Object.values(idl).filter((d: any) => d?.className === 'DEnumLiteral' && d.father === x).map((d: any) => d.name).sort();
+            return { listed, records };
+        }, fm);
+        const start = await stored();
+        if (!eq(start.listed, ['steel', 'aluminum', 'carbon'])) return [false, JSON.stringify({ why: 'unexpected start', start })];
+        const out: unknown[] = [];
+        for (const want of [['aluminum', 'carbon'], ['carbon', 'aluminum']]) {
+            await click(page);
+            const r = await call(page, ED, 'setLiterals', [fm, want]);
+            await waitUntil(page, (a: any) => {
+                const idl = (window as any).store.getState().idlookup;
+                return JSON.stringify((idl[a.fm]?.literals ?? []).map((l: string) => idl[l]?.name)) === JSON.stringify(a.want);
+            }, { fm, want }, 10000);
+            await settled(page);
+            const s = await stored();
+            out.push({ want, r, ...s });
+            if (r.threw || !eq(s.listed, want) || !eq(s.records, [...want].sort())) return [false, JSON.stringify(out)];
+        }
+        return [true, JSON.stringify(out)];
+    });
 
     // Statement 35 (FR-4.5), last: it reloads the page.
     await step('S35 FR-4.5 setLiterals(FrameMaterial, [steel, aluminum, carbon, titanium]), save, reload: FrameMaterial has those four literals in that order', async () => {

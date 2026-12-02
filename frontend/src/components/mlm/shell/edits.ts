@@ -20,7 +20,7 @@ import { readDeepModel } from './deepModelReader';
 import { pointerOf } from './mlmMarker';
 import { BUSY_MESSAGE, isExecuting, preflightProblem, runExclusive } from './executor';
 import type { ExecResult } from './executor';
-import { WAIT_MS, inUndoGroup, waitFor, waitForSlot } from './settle';
+import { WAIT_MS, flushCommit, inUndoGroup, waitFor, waitForSlot } from './settle';
 
 // ---------------------------------------------------------------- helpers (not exported)
 
@@ -250,11 +250,38 @@ export function setLiterals(enumeratorId: Id, literals: readonly string[]): void
     if (rec?.className !== 'DEnumerator') return;
     const problem = literalsProblem(String(rec.name ?? ''), literals);
     if (problem) { U.alert('w', problem); return; }
+    void replaceLiterals(enumeratorId, [...literals]).catch((e) => U.alert('w', msgOf(e)));
+}
+
+/**
+ * The positional replace of setLiterals in two passes (Elias C20). Jjodel's rename refuses a name a sibling literal still
+ * has, and it checks the committed store, so: pass 1 renames the kept literals whose name changes to temporary unique
+ * names and deletes the surplus ones (from the end); once that is committed, pass 2 renames them to their targets and
+ * adds the extra literals. Literal ids of kept positions are kept.
+ */
+async function replaceLiterals(enumeratorId: Id, literals: readonly string[]): Promise<void> {
     const E = literalIds(enumeratorId);
     const common = Math.min(E.length, literals.length);
-    for (let i = 0; i < common; i++) if (idl()[E[i]]?.name !== literals[i]) L(E[i]).name = literals[i];
+    const renames: Array<[Id, string, string]> = [];
+    const tag = Date.now().toString(36);
+    for (let i = 0; i < common; i++) if (idl()[E[i]]?.name !== literals[i]) renames.push([E[i], `__mlm_tmp_${tag}_${i}`, literals[i]]);
+    const surplus = E.slice(literals.length);
+    // Pass 1.
+    for (const [id, tmp] of renames) L(id).name = tmp;
+    for (const id of [...surplus].reverse()) L(id).delete();
+    if (renames.length > 0 || surplus.length > 0) {
+        await flushCommit();
+        await waitFor(`the literals of '${enumeratorId}' to take temporary names`,
+            () => renames.every(([id, tmp]) => idl()[id]?.name === tmp) && surplus.every((id) => !idl()[id]));
+    }
+    // Pass 2.
+    for (const [id, , name] of renames) L(id).name = name;
     for (let i = E.length; i < literals.length; i++) L(enumeratorId).addLiteral(literals[i]);
-    for (let i = E.length - 1; i >= literals.length; i--) L(E[i]).delete();
+    await flushCommit();
+    await waitFor(`the literals of '${enumeratorId}' to read back`, () => {
+        const now = literalIds(enumeratorId).map((l) => idl()[l]?.name);
+        return now.length === literals.length && literals.every((n, i) => now[i] === n);
+    });
 }
 
 // ---------------------------------------------------------------- delete with cascade (Task 19; FR-5.2, FR-5.3)
