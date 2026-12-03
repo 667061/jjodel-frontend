@@ -1,0 +1,451 @@
+/**
+ * s5Instantiate.ts -- slice S5 E2E (thesis plan Tasks 17, 18, 19): Instantiate, edits, delete, at the shell.
+ *
+ * One MLM project made through the New Project dialog ("multi-level (MLM)", the build on its first open, §3.2 as
+ * amended); the MLM tab is open. BC1 (requirements §1.1) is then built through the shell, in the page, through the
+ * Vite dev server's source URLs:
+ *   - levels O1..O3 with executeAddLevel; O0's potency (1, 1, 3);
+ *   - Bicycle, Component (1, 1, 3) and Customer (3, 3, 1) on O0; FrameMaterial (steel, aluminum, carbon) on O0;
+ *   - their attributes and the extensions with executeAddAttribute;
+ *   - RacingBike, RacingFrame, ChallengerA2XL, RocketA1XL, Bike134123, Frame134123 and SusanStorm with
+ *     executeInstantiate (d = 0 values from the form's value map).
+ *
+ * Task 17 checks (executor): the shape of FR-2.4, FR-6.1, FR-6.2 (six fields), FR-6.6 and FR-6.8, read back through
+ * the store and `dumpModel`; no `instances` or `owner` slot; FR-6.5 (one Ctrl+Z removes the new clabject and its slot,
+ * one history entry, counts back); FR-6.4 (four refusals, stage 'plan', nothing created); pre-flight (a data type id
+ * not in idlookup: stage 'preflight', nothing created); the flush before the group (an edit made just before an
+ * Instantiate survives its Undo); Review Focus 3 (a second operation while one runs is refused, the first completes).
+ * The time of one Instantiate on BC1 is printed as an INFO line [M].
+ *
+ * Expected on the branch head: only PASS lines, `CONTROL ok ...`, `SUMMARY pass=<n> fail=0 controls_ok=<n> controls_broken=0`.
+ *
+ *   PROBE_URL=http://localhost:3077 MLM_BROWSER=msedge \
+ *     node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/smoke/mlm/s5Instantiate.ts
+ */
+import type { Page } from '@playwright/test';
+import { URL, WAIT_MS, check, clickPane, control, dumpModel, launch, summary } from './lib.ts';
+
+const NAME = 'Bicycle';
+const TAB = '.dock-tabpane-active .mlm-tab';
+const MOD = process.platform === 'darwin' ? 'Meta' : 'Control';
+/** The refusal of a second operation while one runs (Review Focus 3; brief point 2). */
+const BUSY = 'Another MLM operation is running.';
+
+/** Waits for a page condition; false instead of a throw. */
+async function waitUntil(page: Page, fn: (arg: any) => boolean, arg: unknown, timeout = WAIT_MS): Promise<boolean> {
+    return page.waitForFunction(fn, arg, { timeout }).then(() => true, () => false);
+}
+
+/** Runs one check body; a throw is a FAIL with its message, so the red run goes on. */
+async function step(label: string, body: () => Promise<[boolean, string]>): Promise<boolean> {
+    try {
+        const [ok, detail] = await body();
+        check(label, ok, detail);
+        return ok;
+    } catch (e) {
+        check(label, false, e instanceof Error ? e.message.split('\n')[0] : String(e));
+        return false;
+    }
+}
+
+/** Installs `window.__s5`, the page-side helpers of this script (module URLs, store reads, waits). */
+async function installPageLib(page: Page, modelId: string): Promise<void> {
+    await page.evaluate((mid: string) => {
+        const w = window as any;
+        const P: Record<string, string> = {
+            EX: '/src/components/mlm/shell/executor.ts',
+            ED: '/src/components/mlm/shell/edits.ts',
+            HK: '/src/components/mlm/mlmHostHooks.ts',
+            RD: '/src/components/mlm/shell/deepModelReader.ts',
+            CA: '/src/components/editor-v2/hooks/createAdapter.ts',
+            SEL: '/src/redux/selectors/selectors.ts',
+        };
+        const s: any = { mid, P };
+        s.idl = () => w.store.getState().idlookup;
+        s.imp = (k: string) => import(P[k]);
+        s.dm = async () => (await s.imp('RD')).readDeepModel(w.store.getState(), mid);
+        /** 'O1', 'RacingFrame' or 'RacingFrame.weight' -> id (first match), or null. */
+        s.find = (dm: any, path: string) => {
+            const [a, b] = path.split('.');
+            const top = [...dm.elements.values()].find((e: any) => (e.cls === 'Clabject' || e.cls === 'Model') && e.name === a) as any;
+            if (!top) return null;
+            if (!b) return top.id;
+            const f = (top.features ?? []).map((x: string) => dm.elements.get(x)).find((e: any) => e && e.name === b);
+            return f ? f.id : null;
+        };
+        s.id = async (path: string) => s.find(await s.dm(), path);
+        s.counts = () => {
+            const c: Record<string, number> = { DObject: 0, DValue: 0, DVertex: 0 };
+            for (const d of Object.values(s.idl()) as any[]) if (d && c[d.className] !== undefined) c[d.className]++;
+            return c;
+        };
+        s.L = (id: string) => w.LPointerTargetable.fromPointer(id);
+        s.prim = async (n: string) => { const m = await s.imp('SEL'); const S = m.default ?? m.Selectors; return S.getPrimitiveType(n).id as string; };
+        s.sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+        s.until = async (f: () => any, ms = 60000) => {
+            const end = Date.now() + ms;
+            for (;;) {
+                let v: any;
+                try { v = await f(); } catch { v = undefined; }
+                if (v) return v;
+                if (Date.now() > end) return null;
+                await s.sleep(50);
+            }
+        };
+        /** The raw slots of an element: slot name -> raw values (first slot of a name wins). */
+        s.raw = (id: string) => {
+            const idl = s.idl();
+            const out: Record<string, unknown[]> = {};
+            for (const v of idl[id]?.features ?? []) {
+                const r = idl[v];
+                const n = idl[r?.instanceof]?.name;
+                if (n && !(n in out)) out[n] = r.values ?? [];
+            }
+            return out;
+        };
+        s.undoLen = () => w.statehistory?.all?.undoable?.length ?? -1;
+        w.__s5 = s;
+    }, modelId);
+}
+
+/** New Project -> "multi-level (MLM)" -> the MLM tab is up. Returns the deep model id, or null. */
+async function newMlmProject(page: Page): Promise<string | null> {
+    await page.goto(`${URL}/#/allProjects`, { waitUntil: 'domcontentloaded', timeout: 300000 });
+    await page.locator('button', { hasText: 'New Project' }).first().waitFor({ state: 'visible', timeout: 300000 });
+    await page.waitForTimeout(1500);
+    await page.locator('button', { hasText: 'New Project' }).first().click();
+    const field = page.locator('#project-name');
+    await field.waitFor({ state: 'visible', timeout: 10000 });
+    await field.fill(NAME);
+    await page.locator('.dialog-content label', { hasText: 'multi-level (MLM)' }).first().click({ timeout: 5000 });
+    await page.locator('.dialog-content button', { hasText: /^\s*Create/ }).last().click();
+    const entered = await waitUntil(page, () => /#\/project\?id=/.test(location.hash), undefined, 30000);
+    if (!entered) return null;
+    const tabUp = await waitUntil(page, (sel: string) => document.querySelectorAll(`${sel} .react-flow__node`).length >= 1, TAB, 120000);
+    if (!tabUp) return null;
+    await page.waitForTimeout(2000);
+    await page.addStyleTag({ content: '.notification-widget, .notification-content, .donation-banner { pointer-events: none !important; display: none !important; }' }).catch(() => {});
+    return page.evaluate(() => {
+        const w = window as any;
+        const idl = w.store.getState().idlookup;
+        const p = idl[w.LProject.getProject().id];
+        return ((p?.models ?? []) as string[]).find((m) => idl[m]?._state?.mlm?.role === 'deepModel') ?? null;
+    });
+}
+
+/** BC1 through the shell (Task 17: top clabjects and FrameMaterial with createInstance and the L-API, as T2.2's
+ *  rebuild did, until Task 18's edits exist). Returns the failed steps and the time of one Instantiate. */
+async function buildBc1(page: Page): Promise<{ failed: string[]; instantiateMs: number | null }> {
+    return page.evaluate(async () => {
+        const w = window as any;
+        const s = w.__s5;
+        const failed: string[] = [];
+        let instantiateMs: number | null = null;
+        let ex: any;
+        try { ex = await s.imp('EX'); } catch (e) { return { failed: [`import executor: ${String(e).split('\n')[0]}`], instantiateMs }; }
+        const ca = await s.imp('CA');
+        const mid = s.mid;
+        const ok = (label: string, r: any) => { if (!r || r.ok !== true) failed.push(`${label}: ${JSON.stringify(r)}`); return r?.ok === true; };
+        const O0 = await s.id('O0');
+        // O0 (1, 1, 3) (requirements §1.1, "M0 has potency (1, 1, 3)").
+        const l0 = s.L(O0);
+        l0.$start.value = 1; l0.$end.value = 1; l0.$depth.value = 3;
+        await s.until(() => String(s.raw(O0).depth?.[0]) === '3');
+        let typeLevel = O0;
+        for (const n of ['O1', 'O2', 'O3']) {
+            ok(`addLevel ${n}`, await ex.executeAddLevel(mid, { typeModelId: typeLevel }));
+            typeLevel = await s.until(() => s.id(n));
+        }
+        const top = async (name: string, pot: [number, number, number]) => {
+            const r = ca.createInstance(mid, 'Clabject', O0, 'elements', { name, start: pot[0], end: pot[1], depth: pot[2] });
+            ok(`top ${name}`, r);
+            await s.until(async () => (await s.id(name)) && s.raw(await s.id(name)).types !== undefined);
+        };
+        await top('Bicycle', [1, 1, 3]);
+        await top('Component', [1, 1, 3]);
+        await top('Customer', [3, 3, 1]);
+        const EB = await s.prim('EBoolean'); const ED = await s.prim('EDouble'); const ES = await s.prim('EString');
+        const attr = async (owner: string, name: string, dataType: string, pot?: [number, number, number]) => {
+            const req: any = { ownerId: await s.id(owner), name, dataType };
+            if (pot) req.pot = { start: pot[0], end: pot[1], depth: pot[2] };
+            ok(`attr ${owner}.${name}`, await ex.executeAddAttribute(mid, req));
+        };
+        await attr('Bicycle', 'suitedForRace', EB, [1, 1, 1]);
+        await attr('Bicycle', 'suitedForToughTerrain', EB, [1, 1, 1]);
+        await attr('Bicycle', 'regularSalesPrice', ED, [1, 1, 2]);
+        await attr('Component', 'weight', ED, [1, 1, 2]);
+        await attr('Component', 'serialNumber', ES, [1, 1, 3]);
+        await attr('Customer', 'fullName', ES);
+        // FrameMaterial (E1): a DEnumerator in mlmTypes, listed in O0.ownedEnumerations.
+        const idl = s.idl();
+        const pkg = (idl[mid].packages as string[]).find((p) => idl[p]?.name === 'mlmTypes');
+        s.L(pkg).addEnumerator('FrameMaterial');
+        const en = await s.until(() => (s.idl()[pkg!].enums ?? s.idl()[pkg!].classifiers ?? []).find((x: string) => s.idl()[x]?.name === 'FrameMaterial')
+            ?? (Object.values(s.idl()) as any[]).find((d) => d?.className === 'DEnumerator' && d.name === 'FrameMaterial' && d.father === pkg)?.id);
+        if (!en) failed.push('enumerator FrameMaterial');
+        else {
+            for (const lit of ['steel', 'aluminum', 'carbon']) {
+                s.L(en).addLiteral(lit);
+                await s.until(() => (s.idl()[en].literals ?? []).some((x: string) => s.idl()[x]?.name === lit));
+            }
+            s.L(O0).$ownedEnumerations.values = [en];
+            await s.until(() => (s.raw(O0).ownedEnumerations ?? []).includes(en));
+        }
+        const inst = async (type: string, target: string, name: string, values?: Record<string, string>) => {
+            const t0 = performance.now();
+            const r = await ex.executeInstantiate(mid, { typeId: await s.id(type), targetModelId: await s.id(target), name, values });
+            const ms = performance.now() - t0;
+            ok(`instantiate ${type} -> ${target} ${name}`, r);
+            return ms;
+        };
+        await inst('Bicycle', 'O1', 'RacingBike', { suitedForRace: 'true', suitedForToughTerrain: 'false' });
+        await inst('Component', 'O1', 'RacingFrame');
+        await attr('RacingBike', 'uciCertified', EB, [1, 1, 1]);
+        for (const n of ['topTubeLength', 'downTubeLength', 'seatTubeLength']) await attr('RacingFrame', n, ED, [1, 1, 1]);
+        if (en) await attr('RacingFrame', 'material', en, [1, 1, 1]);
+        await inst('RacingBike', 'O2', 'ChallengerA2XL', { regularSalesPrice: '4999.00', uciCertified: 'true' });
+        await attr('ChallengerA2XL', 'forTallCyclists', EB, [1, 1, 0]);
+        await inst('RacingFrame', 'O2', 'RocketA1XL');
+        await inst('ChallengerA2XL', 'O3', 'Bike134123');
+        instantiateMs = await inst('RocketA1XL', 'O3', 'Frame134123', { serialNumber: 's134123' });
+        await inst('Customer', 'O3', 'SusanStorm', { fullName: 'Susan Storm' });
+        return { failed, instantiateMs };
+    });
+}
+
+/** What the shape checks read about one element and its fields. */
+interface Shape { id: string | null; types: string[]; pot: unknown[]; isAbstract: unknown[]; isMultiType: unknown[]; supers: unknown[];
+    fields: { name: string; typeOf: string | null; pot: unknown[]; dataType: unknown; value: unknown[] }[] }
+
+async function shapeOf(page: Page, path: string): Promise<Shape> {
+    return page.evaluate(async (p: string) => {
+        const s = (window as any).__s5;
+        const dm = await s.dm();
+        const id = s.find(dm, p);
+        const pathOf = (x: string | undefined) => {
+            const e = x ? dm.elements.get(x) : undefined;
+            if (!e) return x ?? null;
+            const c = e.container ? dm.elements.get(e.container) : null;
+            return c && c.cls === 'Clabject' ? `${c.name}.${e.name}` : e.name;
+        };
+        if (!id) return { id: null, types: [], pot: [], isAbstract: [], isMultiType: [], supers: [], fields: [] };
+        const r = s.raw(id);
+        const e = dm.elements.get(id);
+        const fields = (e.features ?? []).map((f: string) => {
+            const fr = s.raw(f);
+            const dt = s.idl()[(fr.type ?? [])[0]];
+            return { name: dm.elements.get(f)?.name, typeOf: pathOf((fr.types ?? [])[0]), pot: [fr.start, fr.end, fr.depth].map((v: any) => (v ?? []).map(String)),
+                dataType: dt ? dt.name : null, value: fr.value ?? [] };
+        });
+        return { id, types: (r.types ?? []).map((t: string) => pathOf(t)), pot: [r.start, r.end, r.depth].map((v: any) => (v ?? []).map(String)),
+            isAbstract: (r.isAbstract ?? []).map(String), isMultiType: (r.isMultiType ?? []).map(String), supers: r.supers ?? [], fields };
+    }, path);
+}
+
+const potIs = (pot: unknown[], s: number, e: number, d: number) => JSON.stringify(pot) === JSON.stringify([[String(s)], [String(e)], [String(d)]]);
+
+/** FR-6.1 on the shape of RacingFrame. Its typed fields are the two the Instantiate created; the extensions added
+ *  after it (FR-4.2) are untyped. */
+function fr61(x: Shape): boolean {
+    const typed = x.fields.filter((y) => y.typeOf !== null);
+    const f = Object.fromEntries(typed.map((y) => [y.name, y]));
+    return !!x.id && JSON.stringify(x.types) === '["Component"]' && potIs(x.pot, 1, 1, 2)
+        && JSON.stringify(x.isAbstract) === '["false"]' && JSON.stringify(x.isMultiType) === '["false"]' && x.supers.length === 0
+        && typed.length === 2 && !!f.weight && !!f.serialNumber
+        && f.weight.typeOf === 'Component.weight' && potIs(f.weight.pot, 1, 1, 1) && f.weight.dataType === 'EDouble' && f.weight.value.length === 0
+        && f.serialNumber.typeOf === 'Component.serialNumber' && potIs(f.serialNumber.pot, 1, 1, 2) && f.serialNumber.dataType === 'EString' && f.serialNumber.value.length === 0;
+}
+
+async function task17(page: Page, modelId: string): Promise<void> {
+    const t0 = Date.now();
+    const built = await buildBc1(page);
+    console.log(`INFO BC1 built through the shell in ${Date.now() - t0} ms; one Instantiate (RocketA1XL -> O3 Frame134123, in-page performance.now around executeInstantiate) took ${built.instantiateMs === null ? 'n/a' : Math.round(built.instantiateMs)} ms`);
+    check('T17 BC1 built through the shell: every executeAddLevel, executeAddAttribute and executeInstantiate returned ok', built.failed.length === 0, JSON.stringify(built.failed).slice(0, 1500));
+
+    await step('T17 FR-2.4 (shell) executeAddLevel: O1..O3 are root Models with level 1..3, typed by the level above, potency (1,1,2), (1,1,1), (1,1,0)', async () => {
+        const r = await page.evaluate(async () => {
+            const s = (window as any).__s5;
+            const dm = await s.dm();
+            return ['O1', 'O2', 'O3'].map((n) => {
+                const e = dm.elements.get(s.find(dm, n));
+                return e ? { n, level: e.level, types: e.types.map((t: string) => dm.elements.get(t)?.name), pot: e.pot, container: e.container, root: (s.idl()[s.mid].objects ?? []).includes(e.id) } : { n };
+            });
+        });
+        const want = [['O0', 2], ['O1', 1], ['O2', 0]] as const;
+        const ok = r.length === 3 && r.every((x: any, i: number) => x.level === i + 1 && JSON.stringify(x.types) === JSON.stringify([want[i][0]])
+            && x.pot?.start === 1 && x.pot?.end === 1 && x.pot?.depth === want[i][1] && x.container === null && x.root === true);
+        return [ok, JSON.stringify(r)];
+    });
+
+    const rf = await shapeOf(page, 'RacingFrame');
+    check('T17 FR-6.1 (shell) RacingFrame: types {Component}, (1,1,2), both flags false, no supers; weight (1,1,1) and serialNumber (1,1,2) typed by Component\'s fields, with their data types, no values',
+        fr61(rf), JSON.stringify(rf));
+    control('negative control (P12): the FR-6.1 predicate accepts RacingFrame with potency (1,1,3)', fr61({ ...rf, pot: [['1'], ['1'], ['3']] }));
+
+    await step('T17 FR-6.2 (shell) RocketA1XL: exactly six fields typed by RacingFrame\'s; weight and the four extensions (1,1,0), serialNumber (1,1,1); none typed by a field of Component; no values', async () => {
+        const x = await shapeOf(page, 'RocketA1XL');
+        const want = ['weight', 'serialNumber', 'topTubeLength', 'downTubeLength', 'seatTubeLength', 'material'];
+        const names = x.fields.map((f) => f.name);
+        const ok = x.fields.length === 6 && want.every((n) => names.includes(n))
+            && x.fields.every((f) => f.typeOf === `RacingFrame.${f.name}` && f.value.length === 0
+                && (f.name === 'serialNumber' ? potIs(f.pot, 1, 1, 1) : potIs(f.pot, 1, 1, 0)))
+            && x.fields.find((f) => f.name === 'material')?.dataType === 'FrameMaterial'
+            && JSON.stringify(x.types) === '["RacingFrame"]' && potIs(x.pot, 1, 1, 1);
+        return [ok, JSON.stringify(x)];
+    });
+    await step('T17 FR-6.6 (shell) Frame134123: types {RocketA1XL}, (1,1,0), one slot serialNumber typed by RocketA1XL.serialNumber holding "s134123"', async () => {
+        const x = await shapeOf(page, 'Frame134123');
+        const f = x.fields[0];
+        return [JSON.stringify(x.types) === '["RocketA1XL"]' && potIs(x.pot, 1, 1, 0) && x.fields.length === 1 && f.name === 'serialNumber'
+            && f.typeOf === 'RocketA1XL.serialNumber' && potIs(f.pot, 1, 1, 0) && JSON.stringify(f.value) === '["s134123"]', JSON.stringify(x)];
+    });
+    await step('T17 FR-6.8 (shell) Customer -> O3 SusanStorm: types {Customer}, (1,1,0), fullName typed by Customer.fullName = "Susan Storm"', async () => {
+        const x = await shapeOf(page, 'SusanStorm');
+        const f = x.fields[0];
+        const onO3 = await page.evaluate(async () => { const s = (window as any).__s5; const dm = await s.dm(); return dm.elements.get(s.find(dm, 'SusanStorm'))?.container === s.find(dm, 'O3'); });
+        return [onO3 && JSON.stringify(x.types) === '["Customer"]' && potIs(x.pot, 1, 1, 0) && x.fields.length === 1 && f.name === 'fullName'
+            && f.typeOf === 'Customer.fullName' && JSON.stringify(f.value) === '["Susan Storm"]', JSON.stringify({ onO3, ...x })];
+    });
+    await step('T17 dumpModel: RacingFrame is in O1.elements typed by Component with depth 2; no object of the deep model has an instances or owner slot', async () => {
+        const dump = await dumpModel(page, modelId);
+        const lines = dump.split('\n');
+        const line = lines.find((l) => l.startsWith(`${NAME}/O1/elements/RacingFrame |`)) ?? '';
+        const ok = /types=\[@Bicycle\/O0\/elements\/Component\]/.test(line) && /depth=\["?2"?\]/.test(line)
+            && !lines.some((l) => / instances=| owner=/.test(l));
+        return [ok, line.slice(0, 400)];
+    });
+
+    // FR-6.5 shape: RocketA1XL -> O3 Frame2 with no value; one Ctrl+Z removes Frame2 and its slot.
+    await step('T17 FR-6.5 (shell) RocketA1XL -> O3 Frame2 without a value: one slot, no value, one history entry; one Ctrl+Z removes Frame2 and its slot, and the DObject/DValue/DVertex counts return', async () => {
+        await clickPane(page);
+        const before = await page.evaluate(() => { const s = (window as any).__s5; return { counts: s.counts(), undo: s.undoLen() }; });
+        const res = await page.evaluate(async () => {
+            const s = (window as any).__s5;
+            const ex = await s.imp('EX');
+            const r = await ex.executeInstantiate(s.mid, { typeId: await s.id('RocketA1XL'), targetModelId: await s.id('O3'), name: 'Frame2' });
+            const id = await s.id('Frame2');
+            const slots = id ? (await s.dm()).elements.get(id).features.map((f: string) => ({ name: s.raw(f).name, value: s.raw(f).value })) : [];
+            return { r, id, slots, undo: s.undoLen() };
+        });
+        await page.waitForFunction(() => { const s = (window as any).__s5; return Object.keys(s.idl()).length > 0; });
+        await page.waitForTimeout(800);
+        const mid = await page.evaluate(() => { const s = (window as any).__s5; return { counts: s.counts() }; });
+        await clickPane(page);
+        await page.keyboard.press(`${MOD}+z`);
+        const gone = await waitUntil(page, (id: string) => !(window as any).__s5.idl()[id], res.id ?? 'x', 30000);
+        await page.waitForTimeout(1500);
+        const after = await page.evaluate((ids: string[]) => { const s = (window as any).__s5; return { counts: s.counts(), alive: ids.filter((x) => !!s.idl()[x]) }; },
+            [res.id ?? '', ...(res.r?.created ?? [])]);
+        const ok = res.r?.ok === true && res.slots.length === 1 && JSON.stringify(res.slots[0].value) === '[]' && res.undo === before.undo + 1
+            && gone && after.alive.length === 0 && JSON.stringify(after.counts) === JSON.stringify(before.counts);
+        return [ok, JSON.stringify({ res, before, mid, after })];
+    });
+
+    await step('T17 FR-6.4 (shell) four refused requests (Bike134123 d = 0; abstract Component; Customer -> O1 outside its range; a taken name) return stage plan and change no count', async () => {
+        const r = await page.evaluate(async () => {
+            const s = (window as any).__s5;
+            const ex = await s.imp('EX');
+            const before = s.counts();
+            const comp = await s.id('Component');
+            const out: any[] = [];
+            out.push(await ex.executeInstantiate(s.mid, { typeId: await s.id('Bike134123'), targetModelId: await s.id('O3'), name: 'X1' }));
+            s.L(comp).$isAbstract.value = true;
+            await s.until(() => String(s.raw(comp).isAbstract?.[0]) === 'true');
+            out.push(await ex.executeInstantiate(s.mid, { typeId: comp, targetModelId: await s.id('O1'), name: 'X2' }));
+            s.L(comp).$isAbstract.value = false;
+            await s.until(() => String(s.raw(comp).isAbstract?.[0]) === 'false');
+            out.push(await ex.executeInstantiate(s.mid, { typeId: await s.id('Customer'), targetModelId: await s.id('O1'), name: 'X3' }));
+            out.push(await ex.executeInstantiate(s.mid, { typeId: comp, targetModelId: await s.id('O1'), name: 'RacingFrame' }));
+            await s.sleep(800);
+            return { out, before, after: s.counts() };
+        });
+        const ok = r.out.length === 4 && r.out.every((x: any) => x?.ok === false && x.stage === 'plan' && typeof x.message === 'string' && x.message.length > 0)
+            && JSON.stringify(r.before) === JSON.stringify(r.after);
+        return [ok, JSON.stringify(r)];
+    });
+
+    await step('T17 pre-flight: a data type id not in idlookup is refused with stage preflight (executeAddAttribute, and executeInstantiate of a type whose field has it) and nothing is created', async () => {
+        const r = await page.evaluate(async () => {
+            const s = (window as any).__s5;
+            const w = window as any;
+            const ex = await s.imp('EX');
+            const ghostType = 'Pointer_MLM_S5_NO_SUCH_TYPE';
+            const before = s.counts();
+            const a = await ex.executeAddAttribute(s.mid, { ownerId: await s.id('RacingFrame'), name: 'ghostAttr', dataType: ghostType });
+            // Component.serialNumber is an EString: EString is taken out of idlookup for the synchronous part of the call
+            // (read, plan, pre-flight run before the first await) and put back at once. (A reference write of a pointer
+            // that does not exist is not stored by Jjodel, so a dangling data type cannot be built through the L-API.)
+            const req = { typeId: await s.id('Component'), targetModelId: await s.id('O1'), name: 'GhostInstance' };
+            const es = await s.prim('EString');
+            const lookup = w.store.getState().idlookup;
+            const saved = lookup[es];
+            delete lookup[es];
+            const removed = !(es in lookup);
+            const pending = ex.executeInstantiate(s.mid, req);
+            lookup[es] = saved;
+            const b = await pending;
+            await s.sleep(800);
+            return { removed, a, b, before, after: s.counts(), ghostAttr: await s.id('RacingFrame.ghostAttr'), ghostInstance: await s.id('GhostInstance') };
+        });
+        const ok = r.removed && r.a?.ok === false && r.a.stage === 'preflight' && r.b?.ok === false && r.b.stage === 'preflight'
+            && JSON.stringify(r.before) === JSON.stringify(r.after) && r.ghostAttr === null && r.ghostInstance === null;
+        return [ok, JSON.stringify(r)];
+    });
+
+    await step('T17 flush before the group (T2.2 §6.2): an edit made just before an Instantiate survives the Ctrl+Z that removes the instance', async () => {
+        await clickPane(page);
+        const res = await page.evaluate(async () => {
+            const s = (window as any).__s5;
+            const ex = await s.imp('EX');
+            const tube = await s.id('RacingFrame.topTubeLength');
+            s.L(tube).$value.value = '555.5';
+            const r = await ex.executeInstantiate(s.mid, { typeId: await s.id('RocketA1XL'), targetModelId: await s.id('O3'), name: 'Frame3' });
+            return { r, tube, id: await s.id('Frame3') };
+        });
+        await clickPane(page);
+        await page.keyboard.press(`${MOD}+z`);
+        const gone = await waitUntil(page, (id: string) => !(window as any).__s5.idl()[id], res.id ?? 'x', 30000);
+        await page.waitForTimeout(1000);
+        const value = await page.evaluate((t: string) => (window as any).__s5.raw(t).value, res.tube);
+        return [res.r?.ok === true && gone && JSON.stringify(value) === '["555.5"]', JSON.stringify({ res, gone, value })];
+    });
+
+    await step('T17 Review Focus 3: a second executeInstantiate started while the first runs is refused with stage plan and "Another MLM operation is running.", isExecuting() is true meanwhile, and the first completes', async () => {
+        const r = await page.evaluate(async () => {
+            const s = (window as any).__s5;
+            const ex = await s.imp('EX');
+            const req = { typeId: await s.id('RocketA1XL'), targetModelId: await s.id('O3'), name: 'Frame4' };
+            const first = ex.executeInstantiate(s.mid, req);
+            const during = ex.isExecuting();
+            const second = await ex.executeInstantiate(s.mid, { ...req, name: 'Frame5' });
+            const a = await first;
+            return { during, second, first: a, after: ex.isExecuting(), f4: !!(await s.id('Frame4')), f5: !!(await s.id('Frame5')) };
+        });
+        const ok = r.during === true && r.second?.ok === false && r.second.stage === 'plan' && r.second.message === BUSY
+            && r.first?.ok === true && r.after === false && r.f4 && !r.f5;
+        return [ok, JSON.stringify(r)];
+    });
+}
+
+async function main(): Promise<number> {
+    const { browser, page } = await launch();
+    try {
+        const modelId = await newMlmProject(page);
+        check('S5 setup: an MLM project through the New Project dialog opens its deep model in the MLM tab', !!modelId, String(modelId));
+        if (modelId) {
+            await installPageLib(page, modelId);
+            await task17(page, modelId);
+        }
+    } catch (e) {
+        check('s5Instantiate ran to the end', false, e instanceof Error ? e.stack ?? e.message : String(e));
+    } finally {
+        await browser.close();
+    }
+    return summary();
+}
+
+main().then((code) => { process.exitCode = code; }, (err: unknown) => {
+    console.log(`ERROR ${err instanceof Error ? err.stack ?? err.message : String(err)}`);
+    summary();
+    process.exitCode = 1;
+});

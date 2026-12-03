@@ -1,15 +1,22 @@
 /**
- * Waiting for the Jjodel store (plan Task 15 Step 4; Task 17 adds the rest of this module). New objects and slots
+ * Waiting for the Jjodel store (plan Task 15 Step 4; completed in Task 17, architecture §5.2). New objects and slots
  * are readable only after the store's commit (~300 ms), and a child cannot be created into a slot that does not
  * resolve yet (thesis spike T2.1 §6.3): poll every POLL_MS, at most WAIT_MS by default.
+ * `inUndoGroup` makes one undo entry of everything an async operation writes (T2.2 §4, §6.1, §6.2): the pending
+ * 300 ms commit is flushed before the group opens (else a user edit still pending would land in the group and be
+ * undone with it), and before it closes (else the operation's last writes would land after it; reducer.ts:1132).
  */
 import { LPointerTargetable } from '../../../joiner';
+import { COMMIT } from '../../../redux/action/action';
+import { beginUndoGroup, endUndoGroup } from '../../../redux/reducer/reducer';
 import type { Id } from '../../../model/mlm/types';
 
 /** Default poll interval of `waitFor`, in ms. */
 export const POLL_MS = 10;
 /** Default timeout of `waitFor` and `waitForSlot`, in ms. */
 export const WAIT_MS = 5000;
+/** The store's batch interval (U.UpdatingTimer): writes queued in it are committed within this time. */
+export const COMMIT_MS = 300;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -25,7 +32,32 @@ export async function waitFor<T>(what: string, get: () => T | null | undefined |
     }
 }
 
-/** Waits until `L(owner)['$' + slot]` resolves (T2.1 §6.3) and returns it. */
-export function waitForSlot(owner: Id, slot: string, timeoutMs = WAIT_MS): Promise<unknown> {
-    return waitFor(`slot ${slot} of ${owner}`, () => (LPointerTargetable.fromPointer(owner as never) as unknown as Record<string, unknown> | undefined)?.['$' + slot], timeoutMs);
+/** True once `L(owner)['$' + slot]` resolves (T2.1 §6.3), false after `timeoutMs` (architecture §5.2). */
+export async function waitForSlot(owner: Id, slot: string, timeoutMs = WAIT_MS): Promise<boolean> {
+    try {
+        await waitFor(`slot ${slot} of ${owner}`, () => (LPointerTargetable.fromPointer(owner as never) as unknown as Record<string, unknown> | undefined)?.['$' + slot], timeoutMs);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/** Commits the writes queued in the store's open batch now, and lets the dispatch run (PreviewBar.tsx flushPendingCommit). */
+export async function flushCommit(): Promise<void> {
+    COMMIT(undefined, false);
+    await sleep(0);
+}
+
+/** One undo entry for `fn`: flush, begin, fn, then flush, 300 ms, flush, end (also when fn throws). */
+export async function inUndoGroup<T>(fn: () => Promise<T>): Promise<T> {
+    await flushCommit();
+    beginUndoGroup();
+    try {
+        return await fn();
+    } finally {
+        await flushCommit();
+        await sleep(COMMIT_MS);
+        await flushCommit();
+        endUndoGroup();
+    }
 }
