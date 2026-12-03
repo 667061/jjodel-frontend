@@ -196,7 +196,15 @@ export function executeAddAttribute(modelId: Id, req: { ownerId: Id; name: strin
         if (pf) return { ok: false, stage: 'preflight', message: pf };
         return carryOut(async (created) => {
             if (!(await waitForSlot(plan.ownerId, 'features'))) throw new Error(`The slot 'features' of '${plan.ownerId}' did not appear.`);
-            const id = create(modelId, 'Attribute', plan.ownerId, 'features', { name: plan.name, ...potSeed(plan.pot) }, created);
+            // FR-4.4 (Elias, choice C5 of run S5-M0): a field name the owner already uses is allowed (WF-17 reports it), but
+            // Jjodel's addObject refuses a taken explicit name (LModelElement.tsx:7398-7407). Such a field is created
+            // without a name, and its name slot is written in the same group.
+            const taken = namesIn(plan.ownerId).includes(plan.name);
+            const id = create(modelId, 'Attribute', plan.ownerId, 'features', { ...(taken ? {} : { name: plan.name }), ...potSeed(plan.pot) }, created);
+            if (taken) {
+                if (!(await waitForSlot(id, 'name'))) throw new Error(`The slot 'name' of the new attribute '${plan.name}' did not appear.`);
+                L(id).$name.value = plan.name;
+            }
             await writeRef(id, 'type', [plan.dataType]);
         });
     });
