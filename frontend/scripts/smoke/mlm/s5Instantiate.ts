@@ -21,6 +21,14 @@
  * WF-17 from the checker), FR-4.5 (addEnumeration, E1), FR-5.1 (setPotency stored, WF-9; one history entry, one
  * Ctrl+Z restores all three slots), FR-7.1 shell part (setValue "920.0", its WF-12 gone), setValue(null), rename and
  * setDataType, and E1 literal editing (setLiterals survives save and reload).
+ * Task 19 checks (delete and hooks, in the MLM tab after the toolbar's Auto layout): the clabject node menu is
+ * exactly "Instantiate…", "Add attribute…", "Delete (with instances)…"; a level's menu has no "Add …" and no
+ * "Duplicate" (C1); "Instantiate…" selects the clabject (until S6); FR-11.1 with mlmHostHooks; FR-5.2 (Delete key,
+ * no dialog, one Ctrl+Z); FR-5.3 (the dialog names the 2 instances; Cancel changes nothing; Confirm deletes the
+ * branch and its nodes are no longer drawn; one Ctrl+Z restores it with types and values); edge deletes from the
+ * edge menu and by Delete on edges only (nothing deleted, the note); a mixed selection (one dialog, the edge stays,
+ * the note, one Ctrl+Z); an enumeration node (C2: info note) and a level typed by another (C3: warning); and E1
+ * "delete O0 with its enumerator" (levels deleted bottom-up through deleteWithCascade).
  * A user's click outside the canvas comes first: Jjodel records undo entries outside an undo group only after its
  * document `mouseup` handler has run (reducer.ts:1349, :1506), which canvas clicks never reach.
  *
@@ -423,8 +431,13 @@ async function task17(page: Page, modelId: string): Promise<void> {
             const during = ex.isExecuting();
             const second = await ex.executeInstantiate(s.mid, { ...req, name: 'Frame5' });
             const a = await first;
-            return { during, second, first: a, after: ex.isExecuting(), f4: !!(await s.id('Frame4')), f5: !!(await s.id('Frame5')) };
+            return { during, second, first: a, after: ex.isExecuting(), f4: !!(await s.id('Frame4')), f5: !!(await s.id('Frame5')), f4id: await s.id('Frame4') };
         });
+        // Frame4 is undone, so that the model stays BC1 for the later checks (FR-5.3 counts 2 instances of RacingFrame).
+        await clickPane(page);
+        await page.keyboard.press(`${MOD}+z`);
+        await waitUntil(page, (id: string) => !(window as any).__s5.idl()[id], r.f4id ?? 'x', 30000);
+        await page.waitForTimeout(800);
         const ok = r.during === true && r.second?.ok === false && r.second.stage === 'plan' && r.second.message === BUSY
             && r.first?.ok === true && r.after === false && r.f4 && !r.f5;
         return [ok, JSON.stringify(r)];
@@ -626,6 +639,336 @@ async function task18(page: Page, modelId: string): Promise<void> {
     });
 }
 
+/** The note of an edge delete in the MLM tab (brief point 9; architecture §6.3). */
+const EDGE_NOTE = "Types, supertypes and level membership can't be removed by deleting an edge.";
+
+/** Records every toast message (U.alert and toast.* both dispatch JjodelEvents.TOAST, 'jjodel:toast') in `__s5.toasts`. */
+async function recordToasts(page: Page): Promise<void> {
+    await page.evaluate(() => {
+        const w = window as any;
+        w.__s5.toasts = [] as { priority: string; text: string }[];
+        window.addEventListener('jjodel:toast', (e: Event) => {
+            const d = (e as CustomEvent).detail ?? {};
+            w.__s5.toasts.push({ priority: String(d.priority ?? ''), text: `${d.title ?? ''} ${d.message ?? ''}`.trim() });
+        });
+    });
+}
+const toastCount = (page: Page, text: string) => page.evaluate((t: string) => ((window as any).__s5.toasts as any[]).filter((x) => x.text.includes(t)).length, text);
+
+/** The canvas node of an element: the vertex whose `model` is the element, in the active MLM tab. */
+async function nodeSel(page: Page, path: string): Promise<string | null> {
+    const vid = await page.evaluate(async (p: string) => {
+        const s = (window as any).__s5;
+        const id = p.startsWith('enum:') ? (Object.values(s.idl()) as any[]).find((d) => d?.className === 'DEnumerator' && d.name === p.slice(5))?.id : await s.id(p);
+        if (!id) return null;
+        const vs = (Object.values(s.idl()) as any[]).filter((d) => d && /Vertex$/.test(d.className) && d.model === id).map((d) => d.id as string);
+        return vs.find((v) => document.querySelector(`.dock-tabpane-active .mlm-tab .react-flow__node[data-id="${v}"]`)) ?? null;
+    }, path);
+    return vid ? `${TAB} .react-flow__node[data-id="${vid}"]` : null;
+}
+
+/** The canvas edge whose D-edge runs from the vertex of `from` to the vertex of `to` (an M1 reference edge), as
+ *  { id, point } with a screen point on its path, or null. */
+async function edgeBetween(page: Page, from: string, to: string): Promise<{ id: string; x: number; y: number } | null> {
+    return page.evaluate(async (a: string[]) => {
+        const s = (window as any).__s5;
+        const idl = s.idl();
+        const [f, t] = [await s.id(a[0]), await s.id(a[1])];
+        const vOf = (id: string) => new Set((Object.values(idl) as any[]).filter((d) => d && /Vertex$/.test(d.className) && d.model === id).map((d) => d.id));
+        const vf = vOf(f); const vt = vOf(t);
+        const els = [...document.querySelectorAll('.dock-tabpane-active .mlm-tab .react-flow__edge')] as HTMLElement[];
+        for (const el of els) {
+            const id = el.getAttribute('data-id') ?? '';
+            const d = idl[id];
+            const st = d?.start ?? d?.__raw?.start; const en = d?.end ?? d?.__raw?.end;
+            if (!(vf.has(st) && vt.has(en))) continue;
+            const p = (el.querySelector('path[stroke="transparent"]') ?? el.querySelector('path[d]')) as SVGPathElement | null;
+            const m = p?.getScreenCTM();
+            if (!p || !m) continue;
+            const q = p.getPointAtLength(p.getTotalLength() * 0.5);
+            return { id, x: q.x * m.a + q.y * m.c + m.e, y: q.x * m.b + q.y * m.d + m.f };
+        }
+        return null;
+    }, [from, to]);
+}
+
+const menuItems = (page: Page) => page.evaluate(() => [...document.querySelectorAll('.context-menu .context-menu__item')].map((e) => (e.textContent || '').trim()));
+/** Waits until no MLM operation runs (executor.isExecuting), i.e. a delete's undo group is closed. */
+async function idle(page: Page): Promise<void> {
+    await page.evaluate(async () => {
+        const s = (window as any).__s5;
+        const ex = await s.imp('EX');
+        await s.until(() => !ex.isExecuting(), 60000);
+    });
+}
+
+/** Closes an open context menu (a click on the empty pane) and waits until it is gone. */
+async function closeMenu(page: Page): Promise<void> {
+    if (await page.locator('.context-menu').count() === 0) return;
+    await clickPane(page);
+    await waitUntil(page, () => document.querySelectorAll('.context-menu .context-menu__item').length === 0, undefined, 5000);
+}
+async function openNodeMenu(page: Page, path: string): Promise<string[]> {
+    const sel = await nodeSel(page, path);
+    if (!sel) throw new Error(`no canvas node for ${path}`);
+    await closeMenu(page);
+    await page.locator(sel).first().click({ button: 'right', force: true });
+    await waitUntil(page, () => document.querySelectorAll('.context-menu .context-menu__item').length > 0, undefined, 5000);
+    return menuItems(page);
+}
+async function clickMenu(page: Page, label: string): Promise<void> {
+    const ok = await page.evaluate((l: string) => {
+        const it = [...document.querySelectorAll('.context-menu .context-menu__item')].find((e) => (e.textContent || '').trim() === l) as HTMLElement | undefined;
+        if (!it) return false;
+        it.click();
+        return true;
+    }, label);
+    if (!ok) throw new Error(`no menu item ${label}`);
+}
+/** Selects a node by a click on its bottom edge (away from the name, whose double click edits it). */
+async function selectNode(page: Page, path: string, shift = false): Promise<void> {
+    const sel = await nodeSel(page, path);
+    if (!sel) throw new Error(`no canvas node for ${path}`);
+    const b = await page.locator(sel).first().boundingBox();
+    if (!b) throw new Error(`no box for ${path}`);
+    if (shift) await page.keyboard.down('Shift');
+    await page.mouse.click(b.x + b.width / 2, b.y + b.height - 4);
+    if (shift) await page.keyboard.up('Shift');
+    await page.waitForTimeout(400);
+}
+const dialogText = (page: Page) => page.evaluate(() => {
+    const d = document.querySelector('.confirm-dialog');
+    return d ? { title: d.querySelector('.confirm-dialog-title')?.textContent ?? '', message: d.querySelector('.confirm-dialog-message')?.textContent ?? '',
+        buttons: [...d.querySelectorAll('button')].map((b) => (b.textContent || '').trim()) } : null;
+});
+
+/** Ids, slots and counts of the RacingFrame branch (RacingFrame, RocketA1XL, Frame134123 and their fields). */
+async function branch(page: Page): Promise<{ ids: string[]; alive: number; counts: Record<string, number>; values: Record<string, unknown>; types: Record<string, unknown> }> {
+    return page.evaluate(async () => {
+        const s = (window as any).__s5;
+        const dm = await s.dm();
+        const ids: string[] = [];
+        for (const n of ['RacingFrame', 'RocketA1XL', 'Frame134123']) {
+            const id = s.find(dm, n);
+            if (!id) continue;
+            ids.push(id, ...dm.elements.get(id).features);
+        }
+        const values: Record<string, unknown> = {}; const types: Record<string, unknown> = {};
+        for (const id of ids) {
+            const e = dm.elements.get(id);
+            const c = e?.container ? dm.elements.get(e.container) : null;
+            const key = c && c.cls === 'Clabject' ? `${c.name}.${e.name}` : e?.name;
+            values[key] = s.raw(id).value ?? null;
+            types[key] = (e?.types ?? []).map((t: string) => dm.elements.get(t)?.name ?? t);
+        }
+        return { ids, alive: ids.filter((x) => !!s.idl()[x]).length, counts: s.counts(), values, types };
+    });
+}
+
+async function task19(page: Page, modelId: string): Promise<void> {
+    await recordToasts(page);
+    // New nodes are not placed until slice S7, so they overlap; the toolbar's Auto layout (ELK) spreads them, as a
+    // user would, so that nodes and edges can be clicked.
+    await page.locator(`${TAB} button[title="Auto layout"]`).first().click().catch(() => undefined);
+    await page.waitForTimeout(4000);
+    if (process.env.S5_SHOT) await page.screenshot({ path: process.env.S5_SHOT }).catch(() => undefined);
+    await step('T19 node menu of a clabject: exactly "Instantiate…", "Add attribute…", "Delete (with instances)…" (no "Add …" item, no "Duplicate")', async () => {
+        const items = await openNodeMenu(page, 'RocketA1XL');
+        await closeMenu(page);
+        return [JSON.stringify(items) === JSON.stringify(['Instantiate…', 'Add attribute…', 'Delete (with instances)…']), JSON.stringify(items)];
+    });
+    await step('T19 node menu of a level (choice C1): Jjodel\'s defaults without any "Add …" item and without "Duplicate"', async () => {
+        const items = await openNodeMenu(page, 'O1');
+        await closeMenu(page);
+        return [items.length > 0 && !items.some((i) => /^Add /.test(i) || i === 'Duplicate') && items.includes('Delete'), JSON.stringify(items)];
+    });
+    await step('T19 the "Instantiate…" item (until S6) selects the clabject on the canvas', async () => {
+        await openNodeMenu(page, 'RocketA1XL');
+        await clickMenu(page, 'Instantiate…');
+        const sel = await nodeSel(page, 'RocketA1XL');
+        const ok = await waitUntil(page, (s: string) => !!document.querySelector(`${s}.selected`), sel, 5000);
+        return [ok, String(sel)];
+    });
+    await step('T19 FR-11.1 with mlmHostHooks: no palette of linguistic metaclasses and no Duplicate button in the MLM tab', async () => {
+        const r = await page.evaluate((tab: string) => ({ tab: document.querySelectorAll(tab).length, palette: document.querySelectorAll(`${tab} .editor-v2-palette`).length,
+            dup: document.querySelectorAll(`${tab} button[title="Duplicate selected"]`).length }), TAB);
+        return [r.tab === 1 && r.palette === 0 && r.dup === 0, JSON.stringify(r)];
+    });
+
+    await step('T19 FR-5.2 Delete key on Frame134123: it goes with its slot and no confirmation; one Ctrl+Z restores both', async () => {
+        const before = await page.evaluate(async () => { const s = (window as any).__s5; const id = await s.id('Frame134123'); return { id, slot: await s.id('Frame134123.serialNumber') }; });
+        await clickPane(page);
+        await selectNode(page, 'Frame134123');
+        await page.keyboard.press('Delete');
+        const gone = await waitUntil(page, (a: string[]) => !(window as any).__s5.idl()[a[0]] && !(window as any).__s5.idl()[a[1]], [before.id, before.slot], 30000);
+        await idle(page);
+        const dialog = await dialogText(page);
+        await page.waitForTimeout(800);
+        await clickPane(page);
+        await page.keyboard.press(`${MOD}+z`);
+        const back = await waitUntil(page, (a: string[]) => !!(window as any).__s5.idl()[a[0]] && !!(window as any).__s5.idl()[a[1]], [before.id, before.slot], 30000);
+        await page.waitForTimeout(1000);
+        const value = await page.evaluate((sl: string) => (window as any).__s5.raw(sl).value, before.slot);
+        return [gone && dialog === null && back && JSON.stringify(value) === '["s134123"]', JSON.stringify({ before, gone, dialog, back, value })];
+    });
+
+    await step('T19 FR-5.3 "Delete (with instances)…" on RacingFrame, then Cancel: the dialog names the 2 instances RocketA1XL and Frame134123 (buttons Confirm, Cancel); nothing changes', async () => {
+        const b0 = await branch(page);
+        await openNodeMenu(page, 'RacingFrame');
+        await clickMenu(page, 'Delete (with instances)…');
+        await waitUntil(page, () => !!document.querySelector('.confirm-dialog'), undefined, 10000);
+        const d = await dialogText(page);
+        await page.locator('.confirm-dialog button', { hasText: 'Cancel' }).click();
+        await page.waitForTimeout(1500);
+        const b1 = await branch(page);
+        const names = (x: { message: string; buttons: string[] } | null) => !!x && /\b2 instances\b/.test(x.message) && x.message.includes('RocketA1XL')
+            && x.message.includes('Frame134123') && x.message.includes('RacingFrame') && JSON.stringify([...x.buttons].sort()) === '["Cancel","Confirm"]';
+        control('negative control (P12): the FR-5.3 dialog predicate accepts a dialog that names only RocketA1XL',
+            names({ message: "Deleting 'RacingFrame' also deletes 1 instance: RocketA1XL.", buttons: ['Cancel', 'Confirm'] }));
+        const ok = names(d) && !(await dialogText(page))
+            && b1.alive === b0.ids.length && JSON.stringify(b1.counts) === JSON.stringify(b0.counts);
+        return [ok, JSON.stringify({ d, before: b0.counts, after: b1.counts, alive: `${b0.ids.length} -> ${b1.alive}` })];
+    });
+
+    await step('T19 FR-5.3 confirmed: RacingFrame, both instances and all their fields are gone and none of their nodes is drawn (their DVertex stay as orphans, as with Jjodel\'s own delete, choice C7); one Ctrl+Z restores all of them with types and values', async () => {
+        const b0 = await branch(page);
+        await clickPane(page);
+        await openNodeMenu(page, 'RacingFrame');
+        await clickMenu(page, 'Delete (with instances)…');
+        await waitUntil(page, () => !!document.querySelector('.confirm-dialog'), undefined, 10000);
+        await page.locator('.confirm-dialog button', { hasText: 'Confirm' }).click();
+        const gone = await waitUntil(page, (ids: string[]) => ids.every((x) => !(window as any).__s5.idl()[x]), b0.ids, 60000);
+        await idle(page);
+        await page.waitForTimeout(1500);
+        const b1 = await page.evaluate(() => (window as any).__s5.counts());
+        const orphans = await page.evaluate(() => { const s = (window as any).__s5; const idl = s.idl(); return (Object.values(idl) as any[]).filter((d) => d && /Vertex$/.test(d.className) && d.model && !idl[d.model]).length; });
+        const drawn = await page.evaluate((ids: string[]) => {
+            const idl = (window as any).__s5.idl();
+            const vs = (Object.values(idl) as any[]).filter((d) => d && /Vertex$/.test(d.className) && ids.includes(d.model)).map((d) => d.id);
+            return vs.filter((v) => document.querySelector(`.dock-tabpane-active .mlm-tab .react-flow__node[data-id="${v}"]`)).length;
+        }, b0.ids);
+        console.log(`INFO FR-5.3 cascade: ${b0.ids.length} elements deleted, ${orphans} orphan DVertex left (Jjodel's syncDeleteVertex does not delete the vertex; choice C7)`);
+        await clickPane(page);
+        await page.keyboard.press(`${MOD}+z`);
+        const back = await waitUntil(page, (ids: string[]) => ids.every((x) => !!(window as any).__s5.idl()[x]), b0.ids, 60000);
+        await page.waitForTimeout(1500);
+        const b2 = await branch(page);
+        const ok = gone && drawn === 0 && b1.DVertex <= b0.counts.DVertex && b1.DObject === b0.counts.DObject - b0.ids.length && back
+            && JSON.stringify(b2.values) === JSON.stringify(b0.values) && JSON.stringify(b2.types) === JSON.stringify(b0.types)
+            && JSON.stringify(b2.counts) === JSON.stringify(b0.counts);
+        return [ok, JSON.stringify({ n: b0.ids.length, before: b0.counts, deleted: b1, drawn, orphanVertices: orphans, restored: b2.counts, valuesEqual: JSON.stringify(b2.values) === JSON.stringify(b0.values) })];
+    });
+
+    await step('T19 edge menu delete on the typing edge Frame134123 -> RocketA1XL: nothing is deleted and the note appears', async () => {
+        const e = await edgeBetween(page, 'Frame134123', 'RocketA1XL');
+        if (!e) throw new Error('no canvas edge Frame134123 -> RocketA1XL');
+        const n0 = await toastCount(page, EDGE_NOTE);
+        const c0 = await page.evaluate(() => (window as any).__s5.counts());
+        await page.keyboard.press('Escape');
+        await page.mouse.click(e.x, e.y, { button: 'right' });
+        await waitUntil(page, () => document.querySelectorAll('.context-menu .context-menu__item').length > 0, undefined, 5000);
+        const items = await menuItems(page);
+        const del = items.find((i) => i === 'Delete reference' || i === 'Delete inheritance');
+        if (!del) throw new Error(`no delete item in the edge menu ${JSON.stringify(items)}`);
+        await clickMenu(page, del);
+        await page.waitForTimeout(1500);
+        const r = await page.evaluate(async (id: string) => { const s = (window as any).__s5; return { edge: !!s.idl()[id], counts: s.counts(), types: (await s.dm()).elements.get(await s.id('Frame134123'))?.types }; }, e.id);
+        const note = (await toastCount(page, EDGE_NOTE)) === n0 + 1;
+        return [r.edge && note && JSON.stringify(r.counts) === JSON.stringify(c0) && r.types?.length === 1, JSON.stringify({ items, ...r, note })];
+    });
+    await step('T19 Delete on a selection of edges only: nothing is deleted and the note appears', async () => {
+        const e = await edgeBetween(page, 'Frame134123', 'RocketA1XL');
+        if (!e) throw new Error('no canvas edge Frame134123 -> RocketA1XL');
+        const n0 = await toastCount(page, EDGE_NOTE);
+        const c0 = await page.evaluate(() => (window as any).__s5.counts());
+        await page.keyboard.press('Escape');
+        await page.mouse.click(e.x, e.y);
+        await page.waitForTimeout(400);
+        const sel = await page.evaluate((tab: string) => ({ nodes: document.querySelectorAll(`${tab} .react-flow__node.selected`).length, edges: document.querySelectorAll(`${tab} .react-flow__edge.selected`).length }), TAB);
+        await page.keyboard.press('Delete');
+        await page.waitForTimeout(1500);
+        const c1 = await page.evaluate(() => (window as any).__s5.counts());
+        const note = (await toastCount(page, EDGE_NOTE)) === n0 + 1;
+        return [sel.nodes === 0 && sel.edges === 1 && note && JSON.stringify(c1) === JSON.stringify(c0), JSON.stringify({ sel, note, c0, c1 })];
+    });
+    await step('T19 mixed selection RacingFrame + the edge Bike134123 -> ChallengerA2XL, Delete: one confirmation; RacingFrame and its instances go, the edge stays, the note appears; one Ctrl+Z restores everything', async () => {
+        const b0 = await branch(page);
+        const e = await edgeBetween(page, 'Bike134123', 'ChallengerA2XL');
+        if (!e) throw new Error('no canvas edge Bike134123 -> ChallengerA2XL');
+        const n0 = await toastCount(page, EDGE_NOTE);
+        await clickPane(page);
+        await page.mouse.click(e.x, e.y);
+        await page.waitForTimeout(400);
+        await selectNode(page, 'RacingFrame', true);
+        const sel = await page.evaluate((tab: string) => ({ nodes: document.querySelectorAll(`${tab} .react-flow__node.selected`).length, edges: document.querySelectorAll(`${tab} .react-flow__edge.selected`).length }), TAB);
+        let dialogs = 0;
+        await page.keyboard.press('Delete');
+        if (await waitUntil(page, () => !!document.querySelector('.confirm-dialog'), undefined, 10000)) {
+            dialogs++;
+            await page.locator('.confirm-dialog button', { hasText: 'Confirm' }).click();
+        }
+        const gone = await waitUntil(page, (ids: string[]) => ids.every((x) => !(window as any).__s5.idl()[x]), b0.ids, 60000);
+        await idle(page);
+        await page.waitForTimeout(1500);
+        const survivors = await page.evaluate((ids: string[]) => ids.filter((x) => !!(window as any).__s5.idl()[x]).map((x) => `${(window as any).__s5.idl()[x]?.name}:${x}`), b0.ids);
+        if (await dialogText(page)) dialogs++;
+        const mid = await page.evaluate(async (id: string) => { const s = (window as any).__s5; return { edge: !!s.idl()[id], bikeTypes: (await s.dm()).elements.get(await s.id('Bike134123'))?.types.length }; }, e.id);
+        const note = (await toastCount(page, EDGE_NOTE)) === n0 + 1;
+        await clickPane(page);
+        await page.keyboard.press(`${MOD}+z`);
+        const back = await waitUntil(page, (ids: string[]) => ids.every((x) => !!(window as any).__s5.idl()[x]), b0.ids, 60000);
+        await page.waitForTimeout(1500);
+        const b2 = await branch(page);
+        const ok = sel.nodes === 1 && sel.edges === 1 && dialogs === 1 && gone && mid.edge && mid.bikeTypes === 1 && note && back
+            && JSON.stringify(b2.values) === JSON.stringify(b0.values) && JSON.stringify(b2.counts) === JSON.stringify(b0.counts);
+        return [ok, JSON.stringify({ sel, dialogs, gone, survivors, mid, note, back, before: b0.counts, after: b2.counts })];
+    });
+
+    await step('T19 choice C2: Delete on the FrameMaterial enumeration node deletes nothing and shows an info note', async () => {
+        const sel = await nodeSel(page, 'enum:FrameMaterial');
+        if (!sel) throw new Error('no canvas node for the enumeration FrameMaterial');
+        const t0 = await page.evaluate(() => (window as any).__s5.toasts.length);
+        const c0 = await page.evaluate(() => (window as any).__s5.counts());
+        await page.keyboard.press('Escape');
+        const b = await page.locator(sel).first().boundingBox();
+        if (!b) throw new Error('no box');
+        await page.mouse.click(b.x + b.width / 2, b.y + b.height - 4);
+        await page.waitForTimeout(400);
+        await page.keyboard.press('Delete');
+        await page.waitForTimeout(1500);
+        const r = await page.evaluate((n: number) => { const s = (window as any).__s5; return { toasts: s.toasts.slice(n), counts: s.counts(), en: (Object.values(s.idl()) as any[]).some((d) => d?.className === 'DEnumerator' && d.name === 'FrameMaterial') }; }, t0);
+        return [r.en && JSON.stringify(r.counts) === JSON.stringify(c0) && r.toasts.length === 1 && r.toasts[0].priority === 'info', JSON.stringify(r)];
+    });
+    await step('T19 choice C3: Delete on level O1 while O2 is typed by it deletes nothing and shows planDelete\'s refusal as a warning', async () => {
+        const t0 = await page.evaluate(() => (window as any).__s5.toasts.length);
+        const c0 = await page.evaluate(() => (window as any).__s5.counts());
+        await page.keyboard.press('Escape');
+        await selectNode(page, 'O1');
+        await page.keyboard.press('Delete');
+        await page.waitForTimeout(1500);
+        const r = await page.evaluate((n: number) => { const s = (window as any).__s5; return { toasts: s.toasts.slice(n), counts: s.counts() }; }, t0);
+        return [JSON.stringify(r.counts) === JSON.stringify(c0) && r.toasts.length === 1 && r.toasts[0].priority === 'warning' && /R-LVL-2/.test(r.toasts[0].text), JSON.stringify(r)];
+    });
+
+    await step('T19 E1 point "delete O0 with its enumerator": deleting the levels bottom-up (deleteWithCascade) removes O0\'s FrameMaterial with O0', async () => {
+        const r = await page.evaluate(async () => {
+            const s = (window as any).__s5;
+            const ed = await s.imp('ED');
+            const out: any[] = [];
+            const asked: string[][] = [];
+            for (const n of ['O3', 'O2', 'O1', 'O0']) {
+                out.push(await ed.deleteWithCascade(s.mid, [await s.id(n)], async (_sum: unknown, names: string[]) => { asked.push([...names]); return true; }));
+            }
+            await s.sleep(1500);
+            const enums = (Object.values(s.idl()) as any[]).filter((d) => d?.className === 'DEnumerator' && d.name === 'FrameMaterial').length;
+            const lits = (Object.values(s.idl()) as any[]).filter((d) => d?.className === 'DEnumLiteral' && ['steel', 'aluminum', 'carbon', 'titanium'].includes(d.name)).length;
+            const dm = await s.dm();
+            return { ok: out.map((x) => x.ok), enums, lits, left: dm.elements.size, askedO0: asked[3] };
+        });
+        return [r.ok.every(Boolean) && r.enums === 0 && r.lits === 0 && r.left === 0, JSON.stringify(r)];
+    });
+}
+
 async function main(): Promise<number> {
     const { browser, page } = await launch();
     try {
@@ -636,6 +979,7 @@ async function main(): Promise<number> {
             check('S5 setup: a click outside the canvas sets Jjodel\'s globalcanundostate', await userClickOutsideCanvas(page));
             await task17(page, modelId);
             await task18(page, modelId);
+            await task19(page, modelId);
         }
     } catch (e) {
         check('s5Instantiate ran to the end', false, e instanceof Error ? e.stack ?? e.message : String(e));

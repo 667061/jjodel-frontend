@@ -20,9 +20,11 @@ import { LPointerTargetable, store } from '../../../joiner';
 import type { DState } from '../../../joiner';
 import { buildIndex } from '../../../model/mlm/deepIndex';
 import { MLM_TYPES_PACKAGE } from '../../../model/mlm/languageSpec';
-import { planAddEnumeration } from '../../../model/mlm/plans';
+import { planAddEnumeration, planDelete } from '../../../model/mlm/plans';
+import type { DeletePlan } from '../../../model/mlm/plans';
 import type { Id, StoredPotency } from '../../../model/mlm/types';
 import { createInstance } from '../../editor-v2/hooks/createAdapter';
+import { syncDeleteVertex } from '../../editor-v2/sync/canvasToJjom';
 import { readDeepModel } from './deepModelReader';
 import { executorHooks, preflight, runExclusive } from './executor';
 import type { ExecResult } from './executor';
@@ -136,6 +138,67 @@ export function createTopClabject(modelId: Id, req: { levelId: Id; name: string;
             if (!r.ok || !r.id) throw new Error(`Jjodel did not create the Clabject '${req.name}' (${r.reason ?? 'no reason given'}).`);
             created.push(r.id);
             await executorHooks.placeNewNode?.(modelId, r.id);
+        });
+    });
+}
+
+/** The message of a delete the user cancelled in the confirmation (deleteWithCascade, stage 'plan'). */
+export const DELETE_CANCELLED = 'The delete was cancelled.';
+
+/** How long a delete may take to leave the store before it counts as failed, in ms. */
+const DELETE_WAIT_MS = 5000;
+
+/** True once the element is no longer in idlookup (after a flush), false after `ms`. */
+async function goneWithin(id: Id, ms = DELETE_WAIT_MS): Promise<boolean> {
+    await flushCommit();
+    try {
+        await waitFor(`the delete of ${id}`, () => !idl()[id], ms);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/** The canvas vertex of an element (a graph vertex whose `model` is the element), or null when it is not drawn. */
+export function vertexOf(elementId: Id): Id | null {
+    for (const d of Object.values(idl())) {
+        if (d && typeof d.className === 'string' && /Vertex$/.test(d.className) && d.model === elementId) return d.id as Id;
+    }
+    return null;
+}
+
+/**
+ * FR-5.2, FR-5.3 (§5.3 with the amendment of 2026-11-30): planDelete gives the set and the summary; `confirm` is
+ * asked only when the delete also removes other clabjects (instances, or the clabjects of a deleted level), with
+ * their names; then, inside one undo group and in planDelete's `order`, every clabject or level that is a node on the
+ * canvas goes with `syncDeleteVertex(vertexId)` (its edges and its element with it, canvasToJjom.ts:402-488), and
+ * every other element (fields, enumerators, elements not drawn) with `L(id).delete()`. An element already gone with
+ * an earlier one is skipped. A refusal, and a cancel (`DELETE_CANCELLED`), return stage 'plan' and change nothing.
+ */
+export function deleteWithCascade(modelId: Id, ids: readonly Id[], confirm: (s: DeletePlan['summary'], names: readonly string[]) => Promise<boolean>): Promise<ExecResult> {
+    return runExclusive(async () => {
+        const m = readDeepModel(store.getState() as unknown as DState, modelId);
+        const plan = planDelete(m, buildIndex(m), ids);
+        if (!plan.ok) return refuse(plan.message);
+        const others = plan.cascade.filter((x) => m.elements.get(x)?.cls === 'Clabject').map((x) => m.elements.get(x)!.name);
+        if (others.length > 0 && !(await confirm(plan.summary, others))) return refuse(DELETE_CANCELLED);
+        return carryOut(async () => {
+            // One element at a time, each waited for until it has left the store: a delete can land later than one
+            // commit (measured in run S5-M0 after a delete and its Undo), and a delete issued while another is still
+            // pending was lost in the same runs.
+            for (const x of plan.order) {
+                if (!idl()[x]) continue;
+                const cls = m.elements.get(x)?.cls;
+                const v = cls === 'Clabject' || cls === 'Model' ? vertexOf(x) : null;
+                if (v) {
+                    syncDeleteVertex(v);
+                    if (await goneWithin(x)) continue;
+                    // syncDeleteVertex returns silently when it cannot use the vertex (canvasToJjom.ts:490).
+                    console.warn('[mlm] deleteWithCascade: the element outlived syncDeleteVertex; deleting it directly', { element: x, vertex: v });
+                }
+                L(x).delete();
+                if (!(await goneWithin(x))) throw new Error(`Jjodel did not delete '${m.elements.get(x)?.name ?? x}'.`);
+            }
         });
     });
 }

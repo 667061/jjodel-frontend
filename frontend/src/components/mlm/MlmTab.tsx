@@ -15,11 +15,22 @@ import { ActiveEditorProvider } from '../editor-v2/ActiveEditorContext';
 import type { EditorV2HostHooks } from '../editor-v2/hostHooks';
 import '../abstract/tabs/EditorSwitch.scss';
 import { MlmColumn } from './MlmColumn';
+import { mlmHostHooks, selectOnCanvas } from './mlmHostHooks';
 
-/** §6.3: no palette of linguistic metaclasses (FR-11.1), and no Duplicate, copy or paste (Elias, 2026-11-25).
- *  The node menu, the delete takeover and the level layout come in slices S5 and S7. One constant, so the editor
- *  gets the same object on every render. */
-const MLM_TAB_HOOKS: EditorV2HostHooks = { hidePalette: true, disableDuplicate: true };
+/** §6.3: the MLM node menu, the delete takeover and the edge note (S5), no palette of linguistic metaclasses
+ *  (FR-11.1), and no Duplicate, copy or paste (Elias, 2026-11-25); the level layout comes in S7. One object per
+ *  model, kept across renders, so the editor does not get a new object on every render. Until slice S6 the menu's
+ *  "Instantiate…" and "Add attribute…" only select the clabject (S6 opens the column's forms). */
+const hooksByModel = new Map<string, EditorV2HostHooks>();
+function hooksFor(modelId: string): EditorV2HostHooks {
+    let hooks = hooksByModel.get(modelId);
+    if (!hooks) {
+        const select = (clabjectId: string) => selectOnCanvas(modelId, clabjectId);
+        hooks = mlmHostHooks(modelId, { openInstantiate: select, openAddAttribute: select });
+        hooksByModel.set(modelId, hooks);
+    }
+    return hooks;
+}
 
 interface OwnProps { modelid: Pointer<DModel, 1, 1, LModel> }
 interface StateProps { model?: LModel; graph?: LGraph }
@@ -47,7 +58,7 @@ function MlmTabComponent({ model, graph }: AllProps): JSX.Element {
                 <ActiveEditorProvider>
                     <div className="editor-switch-container">
                         <div className="editor-switch-stage">
-                            <EditorV2 modelid={model.id} hasViewpoint hostHooks={MLM_TAB_HOOKS} />
+                            <EditorV2 modelid={model.id} hasViewpoint hostHooks={hooksFor(model.id)} />
                         </div>
                     </div>
                 </ActiveEditorProvider>
