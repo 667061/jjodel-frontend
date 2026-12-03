@@ -6,7 +6,7 @@
  * 300 ms commit is flushed before the group opens (else a user edit still pending would land in the group and be
  * undone with it), and before it closes (else the operation's last writes would land after it; reducer.ts:1132).
  */
-import { LPointerTargetable } from '../../../joiner';
+import { LPointerTargetable, store } from '../../../joiner';
 import { COMMIT } from '../../../redux/action/action';
 import { beginUndoGroup, endUndoGroup } from '../../../redux/reducer/reducer';
 import type { Id } from '../../../model/mlm/types';
@@ -39,6 +39,26 @@ export async function waitForSlot(owner: Id, slot: string, timeoutMs = WAIT_MS):
         return true;
     } catch {
         return false;
+    }
+}
+
+/** Resolves once the store has not changed for `quietMs` (after a flush), or after `maxMs`. Used before a delete's undo
+ *  group closes: the canvas reacts to a delete with writes of its own, and one that lands after the group closed
+ *  became a second history entry, so one Ctrl+Z undid it instead of the delete (measured in run S5-M0). */
+export async function untilQuiet(quietMs = 600, maxMs = 5000): Promise<void> {
+    await flushCommit();
+    const st = store as unknown as { getState(): unknown; subscribe(f: () => void): () => void };
+    let last = Date.now();
+    let prev = st.getState();
+    const unsubscribe = st.subscribe(() => {
+        const now = st.getState();
+        if (now !== prev) { prev = now; last = Date.now(); }
+    });
+    const end = Date.now() + maxMs;
+    try {
+        while (Date.now() - last < quietMs && Date.now() < end) await sleep(50);
+    } finally {
+        unsubscribe();
     }
 }
 

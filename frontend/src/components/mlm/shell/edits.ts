@@ -1,8 +1,9 @@
 /**
  * MLM edits (architecture §5.3; plan Task 18).
  *
- * Single-gesture edits (`setPotency`, `setValue`, `setFlag`, `rename`, `setDataType`, `setLiterals`) are plain
- * synchronous L-proxy writes: they land in one 300 ms commit and form one undo delta, with no undo group (§5.3).
+ * Single-gesture edits (`setPotency`, `setValue`, `setFlag`, `rename`, `setDataType`) are plain synchronous L-proxy
+ * writes: they land in one 300 ms commit and form one undo delta, with no undo group (§5.3). `setLiterals` is an
+ * async operation in an undo group (choice C8).
  * Attribute slots are written `$slot.value = v` and cleared with `$slot.value = null` (stored as `[null]`, read as
  * null; `$slot.values = []` leaves an attribute slot as it was, measured in run S5-M0); reference slots are written
  * `$slot.values = [id]` (model/CLAUDE.md §9.3).
@@ -26,9 +27,9 @@ import type { Id, StoredPotency } from '../../../model/mlm/types';
 import { createInstance } from '../../editor-v2/hooks/createAdapter';
 import { syncDeleteVertex } from '../../editor-v2/sync/canvasToJjom';
 import { readDeepModel } from './deepModelReader';
-import { executorHooks, preflight, runExclusive } from './executor';
+import { executorHooks, preflight, runExclusive, slotsLanded } from './executor';
 import type { ExecResult } from './executor';
-import { flushCommit, inUndoGroup, waitFor, waitForSlot } from './settle';
+import { flushCommit, inUndoGroup, untilQuiet, waitFor, waitForSlot } from './settle';
 
 type Raw = Record<string, any>;
 
@@ -75,21 +76,55 @@ export function setDataType(attributeId: Id, dataType: Id): void {
     slotOf(attributeId, 'type').values = [dataType];
 }
 
-/** E1 literal editing (0008): the enumerator's literals become `literals`, in order. Existing literals are renamed in
- *  place (their ids stay), missing ones are added, surplus ones deleted. */
-export function setLiterals(enumeratorId: Id, literals: readonly string[]): void {
-    const d = idl()[enumeratorId];
-    if (d?.className !== 'DEnumerator') throw new Error(`MLM edit: '${enumeratorId}' is not an enumeration.`);
-    const current = ids(d.literals);
-    const en = L(enumeratorId);
-    literals.forEach((name, i) => {
-        if (i < current.length) {
-            if (idl()[current[i]]?.name !== name) L(current[i]).name = name;
-        } else {
-            en.addLiteral(name);
-        }
+/**
+ * E1 literal editing (0008): the enumerator's literals become `literals`, in order, as one MLM operation in one undo
+ * group (Elias, choice C8 of run S5-M0, after review finding I2; this changes the §5.3 signature, which was `void`).
+ * Refused like planAddEnumeration: no literal, an empty or a duplicate literal. Surplus literals are deleted first;
+ * literals whose name changes get a temporary name, then their final one (a reorder must not clash with a name Jjodel
+ * still sees on another literal); missing ones are added at the end. Every step waits until it reads back.
+ */
+export function setLiterals(enumeratorId: Id, literals: readonly string[]): Promise<ExecResult> {
+    return runExclusive(async () => {
+        const d = idl()[enumeratorId];
+        if (d?.className !== 'DEnumerator') return refuse(`'${enumeratorId}' is not an enumeration (R-FEAT-2)`);
+        const name = String(d.name ?? '');
+        if (literals.length === 0) return refuse(`Enumeration '${name}' needs at least one literal (R-FEAT-2)`);
+        if (literals.some((l) => l.trim() === '')) return refuse(`Enumeration '${name}' has an empty literal (R-FEAT-2)`);
+        const dup = literals.find((l, i) => literals.indexOf(l) !== i);
+        if (dup !== undefined) return refuse(`Enumeration '${name}' has the literal '${dup}' twice (R-FEAT-2)`);
+        const nameOf = (x: Id) => idl()[x]?.name as string | undefined;
+        const until = (what: string, ok: () => boolean) => waitFor(what, () => ok() || undefined, DELETE_WAIT_MS);
+        return carryOut(async (created) => {
+            const current = ids(idl()[enumeratorId]?.literals);
+            for (const extra of current.slice(literals.length)) {
+                L(extra).delete();
+                await flushCommit();
+                await until(`the delete of literal ${extra}`, () => !idl()[extra]);
+            }
+            const kept = current.slice(0, literals.length);
+            const changing = kept.map((x, i) => ({ x, to: literals[i] })).filter(({ x, to }) => nameOf(x) !== to);
+            const stamp = Date.now();
+            for (const [k, { x }] of changing.entries()) {
+                const tmp = `__mlm_literal_${stamp}_${k}`;
+                L(x).name = tmp;
+                await flushCommit();
+                await until(`the temporary name of literal ${x}`, () => nameOf(x) === tmp);
+            }
+            for (const { x, to } of changing) {
+                L(x).name = to;
+                await flushCommit();
+                await until(`the literal ${to}`, () => nameOf(x) === to);
+            }
+            for (const to of literals.slice(kept.length)) {
+                L(enumeratorId).addLiteral(to);
+                await flushCommit();
+                const id = await waitFor(`the new literal ${to}`, () => ids(idl()[enumeratorId]?.literals).find((x) => nameOf(x) === to && !kept.includes(x)), DELETE_WAIT_MS);
+                created.push(id);
+            }
+            const now = ids(idl()[enumeratorId]?.literals).map(nameOf);
+            if (JSON.stringify(now) !== JSON.stringify(literals)) throw new Error(`The literals of '${name}' are ${JSON.stringify(now)}, not ${JSON.stringify(literals)}.`);
+        });
     });
-    for (const extra of current.slice(literals.length)) L(extra).delete();
 }
 
 /** The seed keys of a potency: only the slots that are set. */
@@ -134,10 +169,13 @@ export function createTopClabject(modelId: Id, req: { levelId: Id; name: string;
         const pf = preflight(modelId, { metaclasses: ['Clabject'], freeNames: [{ containerId: lv.id, names: [req.name] }], existingIds: [lv.id] });
         if (pf) return { ok: false, stage: 'preflight', message: pf };
         return carryOut(async (created) => {
-            const r = createInstance(modelId, 'Clabject', lv.id, 'elements', { name: req.name, ...potSeed(req.pot), isAbstract: !!req.isAbstract, isMultiType: false });
+            const seed = { name: req.name, ...potSeed(req.pot), isAbstract: !!req.isAbstract, isMultiType: false };
+            const r = createInstance(modelId, 'Clabject', lv.id, 'elements', seed);
             if (!r.ok || !r.id) throw new Error(`Jjodel did not create the Clabject '${req.name}' (${r.reason ?? 'no reason given'}).`);
             created.push(r.id);
             await executorHooks.placeNewNode?.(modelId, r.id);
+            // The seeded slots read back before the group closes, so the next operation sees them (review fix, BUG-1).
+            await slotsLanded([{ id: r.id, slots: seed }]);
         });
     });
 }
@@ -199,6 +237,8 @@ export function deleteWithCascade(modelId: Id, ids: readonly Id[], confirm: (s: 
                 L(x).delete();
                 if (!(await goneWithin(x))) throw new Error(`Jjodel did not delete '${m.elements.get(x)?.name ?? x}'.`);
             }
+            // The canvas's own writes after the delete join this undo entry (review fix pass).
+            await untilQuiet();
         });
     });
 }

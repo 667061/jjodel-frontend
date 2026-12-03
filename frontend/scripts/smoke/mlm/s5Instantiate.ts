@@ -442,6 +442,35 @@ async function task17(page: Page, modelId: string): Promise<void> {
             && r.first?.ok === true && r.after === false && r.f4 && !r.f5;
         return [ok, JSON.stringify(r)];
     });
+
+    // Fix pass, BUG-1 (found in the browser check): the next operation must see what the previous one created.
+    await step('T17 back to back: the moment createTopClabject, executeAddAttribute and executeInstantiate return, the reader shows every created element with its name and potency, so the next operation plans on them (the instance\'s field is named like its type\'s)', async () => {
+        const r = await page.evaluate(async () => {
+            const s = (window as any).__s5;
+            const ex = await s.imp('EX');
+            const ed = await s.imp('ED');
+            const seen: any[] = [];
+            const look = async (label: string, res: any) => {
+                const dm = await s.dm();
+                seen.push({ label, ok: res?.ok, els: (res?.created ?? []).map((id: string) => { const e = dm.elements.get(id); return e ? { name: e.name, pot: e.pot } : null; }) });
+            };
+            const top = await ed.createTopClabject(s.mid, { levelId: await s.id('O0'), name: 'Quick', pot: { start: 1, end: 1, depth: 1 } });
+            await look('top', top);
+            const q = top.ok ? top.created[0] : null;
+            const att = await ex.executeAddAttribute(s.mid, { ownerId: q, name: 'q', dataType: await s.prim('EString'), pot: { start: 1, end: 1, depth: 1 } });
+            await look('attr', att);
+            const ins = await ex.executeInstantiate(s.mid, { typeId: q, targetModelId: await s.id('O1'), name: 'QuickI' });
+            await look('inst', ins);
+            return seen;
+        });
+        const p = (x: any, s: number, e: number, d: number) => x?.pot?.start === s && x?.pot?.end === e && x?.pot?.depth === d;
+        const [top, att, ins] = r;
+        const ok = r.length === 3 && r.every((x: any) => x.ok === true)
+            && top.els[0]?.name === 'Quick' && p(top.els[0], 1, 1, 1)
+            && att.els[0]?.name === 'q' && p(att.els[0], 1, 1, 1)
+            && ins.els.length === 2 && ins.els[0]?.name === 'QuickI' && p(ins.els[0], 1, 1, 0) && ins.els[1]?.name === 'q' && p(ins.els[1], 1, 1, 0);
+        return [ok, JSON.stringify(r)];
+    });
 }
 
 /** Runs the checker in the page on the current deep model; the records of `rule` as { element, related } with names. */
@@ -622,10 +651,10 @@ async function task18(page: Page, modelId: string): Promise<void> {
             const s = (window as any).__s5;
             const ed = await s.imp('ED');
             const en = (Object.values(s.idl()) as any[]).find((d) => d?.className === 'DEnumerator' && d.name === 'FrameMaterial')?.id;
-            ed.setLiterals(en, ['steel', 'aluminum', 'carbon', 'titanium']);
+            const res = await ed.setLiterals(en, ['steel', 'aluminum', 'carbon', 'titanium']);
             const lits = () => (s.idl()[en].literals ?? []).map((l: string) => s.idl()[l]?.name);
-            const ok = await s.until(() => JSON.stringify(lits()) === '["steel","aluminum","carbon","titanium"]', 5000);
-            return { en, ok: !!ok, lits: lits() };
+            const ok = res?.ok === true && await s.until(() => JSON.stringify(lits()) === '["steel","aluminum","carbon","titanium"]', 5000);
+            return { en, res, ok: !!ok, lits: lits() };
         });
         const reopened = await saveReloadReopen(page, modelId);
         const after = await page.evaluate(async (en: string) => {
@@ -636,6 +665,34 @@ async function task18(page: Page, modelId: string): Promise<void> {
         }, set.en);
         return [set.ok && reopened && JSON.stringify(after.lits) === '["steel","aluminum","carbon","titanium"]' && after.material?.kind === 'enum'
             && JSON.stringify(after.material.literals) === '["steel","aluminum","carbon","titanium"]', JSON.stringify({ set, reopened, after })];
+    });
+    // Fix pass, review finding I2 (Elias, choice C8): setLiterals is one MLM operation in one undo group.
+    await step('T18 setLiterals reorders and adds (titanium, aluminum, steel, carbon, bronze) without losing a literal, as one history entry that one Ctrl+Z undoes; an empty list and a duplicate literal are refused with stage plan', async () => {
+        await clickPane(page);
+        const r = await page.evaluate(async () => {
+            const s = (window as any).__s5;
+            const ed = await s.imp('ED');
+            const en = (Object.values(s.idl()) as any[]).find((d) => d?.className === 'DEnumerator' && d.name === 'FrameMaterial')?.id;
+            const lits = () => (s.idl()[en].literals ?? []).map((l: string) => s.idl()[l]?.name);
+            const before = s.undoLen();
+            const res = await ed.setLiterals(en, ['titanium', 'aluminum', 'steel', 'carbon', 'bronze']);
+            await s.sleep(800);
+            const after = { lits: lits(), undo: s.undoLen() };
+            const empty = await ed.setLiterals(en, []);
+            const dup = await ed.setLiterals(en, ['steel', 'steel']);
+            await s.sleep(500);
+            return { en, res, before, after, empty, dup, unchanged: lits() };
+        });
+        await clickPane(page);
+        await page.keyboard.press(`${MOD}+z`);
+        const undone = await waitUntil(page, (en: string) => {
+            const s = (window as any).__s5;
+            return JSON.stringify((s.idl()[en]?.literals ?? []).map((l: string) => s.idl()[l]?.name)) === '["steel","aluminum","carbon","titanium"]';
+        }, r.en, 30000);
+        const ok = r.res?.ok === true && JSON.stringify(r.after.lits) === '["titanium","aluminum","steel","carbon","bronze"]' && r.after.undo === r.before + 1
+            && r.empty?.ok === false && r.empty.stage === 'plan' && r.dup?.ok === false && r.dup.stage === 'plan'
+            && JSON.stringify(r.unchanged) === JSON.stringify(r.after.lits) && undone;
+        return [ok, JSON.stringify({ ...r, undone })];
     });
 }
 
@@ -693,6 +750,10 @@ async function edgeBetween(page: Page, from: string, to: string): Promise<{ id: 
 }
 
 const menuItems = (page: Page) => page.evaluate(() => [...document.querySelectorAll('.context-menu .context-menu__item')].map((e) => (e.textContent || '').trim()));
+/** Jjodel's undo history (all users) and the focused element, for the details of the Undo checks. */
+const histOf = (page: Page) => page.evaluate(() => { const h = (window as any).statehistory; const k = Object.keys(h).find((x) => x !== 'all' && h[x]?.undoable);
+    return { undo: h.all.undoable.length, redo: k ? h[k].redoable?.length : -1, focus: String((document.activeElement as HTMLElement | null)?.className ?? '').slice(0, 40) }; });
+
 /** Waits until no MLM operation runs (executor.isExecuting), i.e. a delete's undo group is closed. */
 async function idle(page: Page): Promise<void> {
     await page.evaluate(async () => {
@@ -799,17 +860,20 @@ async function task19(page: Page, modelId: string): Promise<void> {
         const before = await page.evaluate(async () => { const s = (window as any).__s5; const id = await s.id('Frame134123'); return { id, slot: await s.id('Frame134123.serialNumber') }; });
         await clickPane(page);
         await selectNode(page, 'Frame134123');
+        const h0 = await histOf(page);
         await page.keyboard.press('Delete');
         const gone = await waitUntil(page, (a: string[]) => !(window as any).__s5.idl()[a[0]] && !(window as any).__s5.idl()[a[1]], [before.id, before.slot], 30000);
         await idle(page);
         const dialog = await dialogText(page);
         await page.waitForTimeout(800);
         await clickPane(page);
+        const h1 = await histOf(page);
         await page.keyboard.press(`${MOD}+z`);
         const back = await waitUntil(page, (a: string[]) => !!(window as any).__s5.idl()[a[0]] && !!(window as any).__s5.idl()[a[1]], [before.id, before.slot], 30000);
+        const h2 = await histOf(page);
         await page.waitForTimeout(1000);
         const value = await page.evaluate((sl: string) => (window as any).__s5.raw(sl).value, before.slot);
-        return [gone && dialog === null && back && JSON.stringify(value) === '["s134123"]', JSON.stringify({ before, gone, dialog, back, value })];
+        return [gone && dialog === null && back && JSON.stringify(value) === '["s134123"]', JSON.stringify({ before, gone, dialog, back, value, h0, h1, h2 })];
     });
 
     await step('T19 FR-5.3 "Delete (with instances)…" on RacingFrame, then Cancel: the dialog names the 2 instances RocketA1XL and Frame134123 (buttons Confirm, Cancel); nothing changes', async () => {
@@ -901,6 +965,8 @@ async function task19(page: Page, modelId: string): Promise<void> {
         await page.waitForTimeout(400);
         await selectNode(page, 'RacingFrame', true);
         const sel = await page.evaluate((tab: string) => ({ nodes: document.querySelectorAll(`${tab} .react-flow__node.selected`).length, edges: document.querySelectorAll(`${tab} .react-flow__edge.selected`).length }), TAB);
+        const hist = () => page.evaluate(() => { const h = (window as any).statehistory; const u = Object.keys(h).filter((k) => k !== 'all' && h[k]?.undoable).map((k) => ({ k: k.slice(-12), undo: h[k].undoable.length, redo: h[k].redoable?.length })); return { all: h.all.undoable.length, users: u, gcu: h.globalcanundostate }; });
+        const h0 = await hist();
         let dialogs = 0;
         await page.keyboard.press('Delete');
         if (await waitUntil(page, () => !!document.querySelector('.confirm-dialog'), undefined, 10000)) {
@@ -914,14 +980,43 @@ async function task19(page: Page, modelId: string): Promise<void> {
         if (await dialogText(page)) dialogs++;
         const mid = await page.evaluate(async (id: string) => { const s = (window as any).__s5; return { edge: !!s.idl()[id], bikeTypes: (await s.dm()).elements.get(await s.id('Bike134123'))?.types.length }; }, e.id);
         const note = (await toastCount(page, EDGE_NOTE)) === n0 + 1;
+        const h1 = await hist();
+        await clickPane(page);
+        await page.keyboard.press(`${MOD}+z`);
+        const back = await waitUntil(page, (ids: string[]) => ids.every((x) => !!(window as any).__s5.idl()[x]), b0.ids, 60000);
+        const h2 = await hist();
+        await page.waitForTimeout(1500);
+        const b2 = await branch(page);
+        const ok = sel.nodes === 1 && sel.edges === 1 && dialogs === 1 && gone && mid.edge && mid.bikeTypes === 1 && note && back
+            && JSON.stringify(b2.values) === JSON.stringify(b0.values) && JSON.stringify(b2.counts) === JSON.stringify(b0.counts);
+        return [ok, JSON.stringify({ sel, dialogs, gone, survivors, mid, note, back, before: b0.counts, after: b2.counts, h0, h1, h2 })];
+    });
+    // Fix pass, review finding I1: the note only when a selected edge stays.
+    await step('T19 mixed selection RacingFrame + the typing edge RocketA1XL -> RacingFrame (it goes with the deleted nodes), Delete, Confirm: no edge note; one Ctrl+Z restores everything', async () => {
+        const b0 = await branch(page);
+        const e = await edgeBetween(page, 'RocketA1XL', 'RacingFrame');
+        if (!e) throw new Error('no canvas edge RocketA1XL -> RacingFrame');
+        const n0 = await toastCount(page, EDGE_NOTE);
+        await clickPane(page);
+        await page.mouse.click(e.x, e.y);
+        await page.waitForTimeout(400);
+        await selectNode(page, 'RacingFrame', true);
+        const sel = await page.evaluate((tab: string) => ({ nodes: document.querySelectorAll(`${tab} .react-flow__node.selected`).length, edges: document.querySelectorAll(`${tab} .react-flow__edge.selected`).length }), TAB);
+        await page.keyboard.press('Delete');
+        const dialog = await waitUntil(page, () => !!document.querySelector('.confirm-dialog'), undefined, 10000);
+        if (dialog) await page.locator('.confirm-dialog button', { hasText: 'Confirm' }).click();
+        const gone = await waitUntil(page, (ids: string[]) => ids.every((x) => !(window as any).__s5.idl()[x]), b0.ids, 60000);
+        await idle(page);
+        await page.waitForTimeout(1500);
+        const edgeLeft = await page.evaluate((id: string) => !!(window as any).__s5.idl()[id], e.id);
+        const notes = (await toastCount(page, EDGE_NOTE)) - n0;
         await clickPane(page);
         await page.keyboard.press(`${MOD}+z`);
         const back = await waitUntil(page, (ids: string[]) => ids.every((x) => !!(window as any).__s5.idl()[x]), b0.ids, 60000);
         await page.waitForTimeout(1500);
         const b2 = await branch(page);
-        const ok = sel.nodes === 1 && sel.edges === 1 && dialogs === 1 && gone && mid.edge && mid.bikeTypes === 1 && note && back
-            && JSON.stringify(b2.values) === JSON.stringify(b0.values) && JSON.stringify(b2.counts) === JSON.stringify(b0.counts);
-        return [ok, JSON.stringify({ sel, dialogs, gone, survivors, mid, note, back, before: b0.counts, after: b2.counts })];
+        const ok = sel.nodes === 1 && sel.edges === 1 && dialog && gone && !edgeLeft && notes === 0 && back && JSON.stringify(b2.values) === JSON.stringify(b0.values);
+        return [ok, JSON.stringify({ sel, dialog, gone, edgeLeft, notes, back })];
     });
 
     await step('T19 choice C2: Delete on the FrameMaterial enumeration node deletes nothing and shows an info note', async () => {

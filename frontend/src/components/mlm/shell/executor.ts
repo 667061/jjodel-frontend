@@ -25,7 +25,7 @@ import type { PreflightNeeds } from '../../../model/mlm/plans';
 import type { Id, Potency, StoredPotency } from '../../../model/mlm/types';
 import { classIdOf, createInstance } from '../../editor-v2/hooks/createAdapter';
 import { readDeepModel } from './deepModelReader';
-import { flushCommit, inUndoGroup, waitForSlot } from './settle';
+import { flushCommit, inUndoGroup, waitFor, waitForSlot } from './settle';
 
 export type ExecResult =
     | { readonly ok: true; readonly created: readonly Id[] }
@@ -97,11 +97,47 @@ function potSeed(p: Potency | StoredPotency | null | undefined): Seed {
     return out;
 }
 
+/** What an operation wrote and must read back before it returns: slot name -> the first value (attributes) or the
+ *  values (references). */
+export interface Written { readonly id: Id; readonly slots: Readonly<Record<string, unknown>> }
+
+/** The writes of the running operation (one at a time, runExclusive). */
+let written: Written[] = [];
+
+/** The raw values of an object's slot (by the name of the feature its DValue implements), or undefined. */
+function rawSlot(id: Id, slot: string): unknown[] | undefined {
+    const lookup = idl();
+    for (const v of (lookup[id]?.features ?? []) as Id[]) {
+        const d = lookup[v];
+        if (d && lookup[d.instanceof]?.name === slot) return Array.isArray(d.values) ? d.values : [];
+    }
+    return undefined;
+}
+
+/** True when every slot in `w` reads back as written: an attribute's first value (compared as text), or a reference's values. */
+function readsBack(w: Written): boolean {
+    return Object.entries(w.slots).every(([slot, want]) => {
+        const have = rawSlot(w.id, slot);
+        if (!have) return false;
+        return Array.isArray(want) ? JSON.stringify(have) === JSON.stringify(want) : have.length > 0 && String(have[0]) === String(want);
+    });
+}
+
+/** Waits until all of `ws` read back from the store. Jjodel writes a new object's seeded slots in a deferred
+ *  initialisation that can run after the creating call has returned (measured in run S5-M0: a new clabject's name
+ *  slot was still empty when createTopClabject returned, and the next Instantiate copied the empty name). */
+export async function slotsLanded(ws: readonly Written[], timeoutMs = LANDED_MS): Promise<void> {
+    await flushCommit();
+    await waitFor('the new elements in the store', () => ws.every(readsBack), timeoutMs);
+}
+const LANDED_MS = 10000;
+
 /** Steps 4 and 5: one createInstance whose `ok` and `id` are checked (T2.1 B.6); throws on a host failure. */
 function create(modelId: Id, cls: string, ownerId: Id | null, childKey: string | null, seed: Seed, created: Id[]): Id {
     const r = createInstance(modelId, cls, ownerId, childKey, seed);
     if (!r.ok || !r.id) throw new Error(`Jjodel did not create the ${cls} '${String(seed.name)}' (${r.reason ?? 'no reason given'}).`);
     created.push(r.id);
+    written.push({ id: r.id, slots: seed });
     return r.id;
 }
 
@@ -109,6 +145,7 @@ function create(modelId: Id, cls: string, ownerId: Id | null, childKey: string |
 async function writeRef(id: Id, slot: string, ids: Id[]): Promise<void> {
     if (!(await waitForSlot(id, slot))) throw new Error(`The slot '${slot}' of '${id}' did not appear.`);
     L(id)['$' + slot].values = ids;
+    written.push({ id, slots: { [slot]: ids } });
 }
 
 /** Step 9: deletes the created objects in reverse, each once its deferred initialisation has run (T2.2 §6.4). */
@@ -129,11 +166,16 @@ async function rollback(created: readonly Id[]): Promise<number> {
     return deleted;
 }
 
-/** Steps 3 to 9 around `build`, which pushes every id it creates. */
+/** Steps 3 to 9 around `build`, which pushes every id it creates. Before the group closes, everything the build
+ *  wrote reads back from the store, so the next operation plans on it. */
 async function carryOut(build: (created: Id[]) => Promise<void>): Promise<ExecResult> {
     const created: Id[] = [];
+    written = [];
     try {
-        await inUndoGroup(() => build(created));
+        await inUndoGroup(async () => {
+            await build(created);
+            await slotsLanded(written);
+        });
     } catch (e) {
         const deleted = await rollback(created);
         return { ok: false, stage: 'host', message: messageOf(e), cleanup: { deleted } };
@@ -204,6 +246,7 @@ export function executeAddAttribute(modelId: Id, req: { ownerId: Id; name: strin
             if (taken) {
                 if (!(await waitForSlot(id, 'name'))) throw new Error(`The slot 'name' of the new attribute '${plan.name}' did not appear.`);
                 L(id).$name.value = plan.name;
+                written.push({ id, slots: { name: plan.name } });
             }
             await writeRef(id, 'type', [plan.dataType]);
         });

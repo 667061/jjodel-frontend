@@ -75,12 +75,6 @@ function confirmInDialog(title: string, message: string): Promise<boolean> {
     });
 }
 
-/** The vertices at the ends of a canvas edge (its D-record's start and end), or [] when it has none. */
-function edgeEnds(edgeId: Id): Id[] {
-    const d = idl()[edgeId];
-    return [d?.start, d?.end].map((x) => pointerOf(x)).filter((x): x is Id => !!x);
-}
-
 /** Selects the canvas node of an element (JjodelEvents.SELECT_NODE, which EditorV2 listens to). */
 export function selectOnCanvas(modelId: Id, elementId: Id): void {
     window.dispatchEvent(new CustomEvent(JjodelEvents.SELECT_NODE, { detail: { nodeId: vertexOf(elementId) ?? elementId, modelId } }));
@@ -96,16 +90,14 @@ async function deleteSelection(modelId: Id, nodeIds: readonly string[], edgeIds:
     const requested = elements.map((x) => String(idl()[x]?.name ?? x));
     const level = elements.some((x) => mlmClassOf(x) === 'Model');
     const confirm = (_s: DeletePlan['summary'], others: readonly string[]) => confirmInDialog('Delete with instances', cascadeMessage(requested, others, level));
-    const vertices = new Set(elements.map((x) => vertexOf(x)).filter((x): x is Id => !!x));
-    // Selected edges that touch none of the deleted nodes stay (those that do go with them).
-    const deletedVertices = (): Set<Id> => new Set([...vertices].filter((v) => !idl()[v]));
     const r = await deleteWithCascade(modelId, elements, confirm);
     if (!r.ok) {
         if (r.message !== DELETE_CANCELLED) U.alert('w', r.message);
         return;
     }
-    const gone = deletedVertices();
-    if (edgeIds.some((e) => !edgeEnds(e).some((v) => gone.has(v)))) U.alert('i', EDGE_DELETE_NOTE);
+    // Selected edges that touch a deleted node went with it (syncDeleteVertex deletes a node's edges); the note is for
+    // those that stay (review finding I1: deciding by the ends' vertices failed, since they stay as orphans, C7).
+    if (edgeIds.some((e) => !!idl()[e])) U.alert('i', EDGE_DELETE_NOTE);
 }
 
 export function mlmHostHooks(modelId: Id, ui: { openInstantiate(clabjectId: Id): void; openAddAttribute(clabjectId: Id): void }): EditorV2HostHooks {
