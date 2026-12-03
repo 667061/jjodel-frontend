@@ -4,7 +4,8 @@
  * New offline project -> metamodel `Person { name: EString, friend: Person }` -> model `hk` (no tab opened, so it
  * has no layout record) with bob, carol, dave and alice, alice.friend = bob (the one edge on the canvas) ->
  * EditorV2 mounted with `hostHooks` set, in its own React root over the page, with the app's own module
- * instances (store, React, contexts). The hooks record what they are asked; onDeleteRequest always takes over.
+ * instances (store, React, contexts). The hooks record what they are asked; onDeleteRequest and
+ * onEdgeDeleteRequest always take over.
  * Checks:
  *   - layout: the hook places the nodes on the first open, and the toolbar's Auto layout calls it again;
  *   - the editor rendered (4 nodes, 1 edge, toolbar); the palette is hidden; the toolbar has no Duplicate;
@@ -12,12 +13,15 @@
  *   - delete through the node menu, the Delete and Backspace keys, the toolbar, cut (Ctrl/Cmd+X) and the
  *     multi-select menu: the host is asked with the node ids, nothing is deleted;
  *   - Ctrl/Cmd+C then Ctrl/Cmd+V adds no node;
- *   - a mixed selection of one node and one edge, then Delete: the host is asked with the node id only, and
- *     neither the node nor the edge is deleted (§6.3: if onDeleteRequest returns true, nothing else is deleted).
+ *   - a mixed selection of one node and one edge, then Delete: onDeleteRequest is asked with the node id and the
+ *     edge id, and neither the node nor the edge is deleted (§6.3 as amended 2026-11-26: the host owns the whole
+ *     selection);
+ *   - a selection of the edge alone, then Delete, and the edge menu's "Delete reference": onEdgeDeleteRequest is
+ *     asked with the edge id, onDeleteRequest is not, and nothing is deleted (S5, plan Task 19a).
  * A negative control (P12) runs the mixed case's "nothing deleted" predicate against the state a default delete
  * would leave (node and edge gone) and must reject it.
  *
- * Expected on the branch head: `SUMMARY pass=13 fail=0 controls_ok=1 controls_broken=0`, exit 0.
+ * Expected on the branch head: `SUMMARY pass=15 fail=0 controls_ok=1 controls_broken=0`, exit 0.
  * On a tree without the prop (ec4f2543e) the hooks are ignored and the checks fail, exit 1.
  *
  *   PROBE_URL=http://localhost:3072 MLM_BROWSER=msedge \
@@ -38,7 +42,7 @@ const E = `${H} .react-flow__edge`;
 /** Time for a delete that should not happen to show up, after the host was asked. */
 const SETTLE_MS = 1200;
 
-interface HookLog { menu: string[]; asked: string[][]; layout: number }
+interface HookLog { menu: string[]; asked: string[][]; askedEdges: string[][]; edgeAsked: string[][]; layout: number }
 interface ModelState { objs: string; friend: string[] }
 
 /** Builds the metamodel and the model with its four objects; returns the model id. */
@@ -130,10 +134,11 @@ async function mountHostEditor(page: Page, modelId: string): Promise<string> {
             (await src('/src/components/editor-v2/ActiveEditorContext.tsx')).ActiveEditorProvider,
         ];
         const wrap = (el: any) => providers.reduceRight((acc: any, P: any) => React.createElement(P, null, acc), el);
-        w.__hk = { menu: [] as string[], asked: [] as string[][], layout: 0 };
+        w.__hk = { menu: [] as string[], asked: [] as string[][], askedEdges: [] as string[][], edgeAsked: [] as string[][], layout: 0 };
         const hostHooks = {
             nodeMenuItems: (id: string, d: any[]) => { w.__hk.menu.push(id); return [{ label: 'HOST ITEM' }, ...d.filter((i: any) => i.label !== 'Duplicate')]; },
-            onDeleteRequest: (ids: readonly string[]) => { w.__hk.asked.push([...ids]); return true; },
+            onDeleteRequest: (ids: readonly string[], edgeIds?: readonly string[]) => { w.__hk.asked.push([...ids]); w.__hk.askedEdges.push([...(edgeIds ?? [])]); return true; },
+            onEdgeDeleteRequest: (ids: readonly string[]) => { w.__hk.edgeAsked.push([...ids]); return true; },
             hidePalette: true,
             layout: async (nodes: any[]) => { w.__hk.layout++; return nodes.map((n: any, i: number) => ({ ...n, position: { x: 1000 + i * 300, y: 77 } })); },
             disableDuplicate: true,
@@ -305,7 +310,7 @@ async function main(): Promise<number> {
         });
 
         // Mixed selection: the edge alice -> bob, then carol with Shift; Delete.
-        await step('mixed node+edge selection, Delete: host asked with the node id only, neither node nor edge deleted', async () => {
+        await step('mixed node+edge selection, Delete: host asked with the node id and the edge id, neither node nor edge deleted', async () => {
             await page.keyboard.press('Escape');
             const pt = await page.evaluate((sel: string) => {
                 // UnifiedEdge's invisible hit-test path (transparent, 20px wide), else any drawn path of the edge.
@@ -330,14 +335,65 @@ async function main(): Promise<number> {
             const asked = await askedCount(7);
             await page.waitForTimeout(SETTLE_MS);
             const last = (await hk()).asked.at(-1) ?? [];
+            const lastEdges = (await hk()).askedEdges.at(-1) ?? [];
             const s = await state();
             const edgesAfter = await edgeCount();
             const nothingDeleted = (x: ModelState, edges: number) => untouched(x) && edges === edgesBefore;
             // Negative control (P12): the predicate must reject the state a default delete leaves (carol and the edge gone).
             control('negative control (P12): "nothing deleted" accepts the state after a default delete of carol and the edge',
                 nothingDeleted({ objs: NAMES.filter((n) => n !== 'carol').sort().join(','), friend: [] }, edgesBefore - 1));
-            const ok = mixed && asked && last.length === 1 && last[0] === carolId && nothingDeleted(s, edgesAfter) && (await nodeCount()) === 4;
-            return [ok, JSON.stringify({ selection: sel, carolId, last, edges: `${edgesBefore} -> ${edgesAfter}`, ...s })];
+            const ok = mixed && asked && last.length === 1 && last[0] === carolId && lastEdges.length === 1 && lastEdges[0] === sel.edges[0]
+                && nothingDeleted(s, edgesAfter) && (await nodeCount()) === 4;
+            return [ok, JSON.stringify({ selection: sel, carolId, last, lastEdges, edges: `${edgesBefore} -> ${edgesAfter}`, ...s })];
+        });
+
+        // Edges only (S5): the edge alice -> bob alone, then Delete; then its menu's "Delete reference".
+        const edgePoint = () => page.evaluate((sel: string) => {
+            const p = (document.querySelector(`${sel} path[stroke="transparent"]`) ?? document.querySelector(`${sel} path[d]`)) as SVGPathElement | null;
+            const m = p?.getScreenCTM();
+            if (!p || !m) return null;
+            const q = p.getPointAtLength(p.getTotalLength() * 0.3);
+            return { x: q.x * m.a + q.y * m.c + m.e, y: q.x * m.b + q.y * m.d + m.f };
+        }, E);
+        await step('edge-only selection, Delete: onEdgeDeleteRequest asked with the edge id, onDeleteRequest not asked, nothing deleted', async () => {
+            await page.keyboard.press('Escape');
+            await pick('dave');
+            const pt = await edgePoint();
+            if (!pt) throw new Error('no edge path on the canvas');
+            await page.mouse.click(pt.x, pt.y);
+            await page.waitForTimeout(400);
+            const sel = await page.evaluate((a: string[]) => ({
+                nodes: document.querySelectorAll(`${a[0]}.selected`).length,
+                edges: [...document.querySelectorAll(`${a[1]}.selected`)].map((e) => e.getAttribute('data-id') ?? e.id),
+            }), [N, E]);
+            const before = await hk();
+            const edgesBefore = await edgeCount();
+            await page.keyboard.press('Delete');
+            const asked = await waitUntil(page, (k: number) => (window as any).__hk.edgeAsked.length === k, before.edgeAsked.length + 1, 5000);
+            await page.waitForTimeout(SETTLE_MS);
+            const after = await hk();
+            const s = await state();
+            const ok = sel.nodes === 0 && sel.edges.length === 1 && asked && JSON.stringify(after.edgeAsked.at(-1)) === JSON.stringify(sel.edges)
+                && after.asked.length === before.asked.length && untouched(s) && (await edgeCount()) === edgesBefore && (await nodeCount()) === 4;
+            return [ok, JSON.stringify({ selection: sel, edgeAsked: after.edgeAsked.at(-1), onDeleteRequestCalls: `${before.asked.length} -> ${after.asked.length}`, ...s })];
+        });
+        await step('edge menu "Delete reference": onEdgeDeleteRequest asked with the edge id, nothing deleted', async () => {
+            await page.keyboard.press('Escape');
+            const pt = await edgePoint();
+            if (!pt) throw new Error('no edge path on the canvas');
+            const edgeId = await page.locator(E).first().getAttribute('data-id');
+            await page.mouse.click(pt.x, pt.y, { button: 'right' });
+            await waitUntil(page, () => document.querySelectorAll('.context-menu .context-menu__item').length > 0, undefined, 5000);
+            const menu = await page.evaluate(() => [...document.querySelectorAll('.context-menu .context-menu__item')].map((e) => (e.textContent || '').trim()));
+            const before = await hk();
+            await menuClick('Delete reference');
+            const asked = await waitUntil(page, (k: number) => (window as any).__hk.edgeAsked.length === k, before.edgeAsked.length + 1, 5000);
+            await page.waitForTimeout(SETTLE_MS);
+            const after = await hk();
+            const s = await state();
+            const ok = asked && JSON.stringify(after.edgeAsked.at(-1)) === JSON.stringify([edgeId]) && after.asked.length === before.asked.length
+                && untouched(s) && (await edgeCount()) === 1 && (await nodeCount()) === 4;
+            return [ok, JSON.stringify({ menu, edgeId, edgeAsked: after.edgeAsked.at(-1), ...s })];
         });
     } catch (e) {
         check('smoke ran to the end', false, e instanceof Error ? e.stack ?? e.message : String(e));
