@@ -1,11 +1,25 @@
 /**
- * The MLM executor (thesis plan Task 17; architecture §5.2; design 02-design.md §2.2, §2.3, §3, §9.2).
- * Each operation runs the nine steps of §5.2: plan (pure core) -> pre-flight against the host -> undo group ->
- * create the clabject or level -> create its fields -> write its references -> placement (no-op until S7) ->
- * close the group -> on a host failure, clean up after the group has closed.
- * No `instances` or `owner` slot is ever written (architecture §3.1). No creator is wrapped in a TRANSACTION
- * (rule 12): `createInstance` opens its own; an undo group is not a TRANSACTION.
+ * The MLM executor (thesis plan Task 17; architecture §5.2): carries out a plan of the pure core as ONE undo step.
+ *
+ * `executeInstantiate` follows the nine steps of §5.2 (thesis spike T2.2 §4 with decision 0009's changes):
+ *   1. plan: readDeepModel, buildIndex, planInstantiate; a refusal returns stage 'plan';
+ *   2. pre-flight (`preflightProblem`): the metaclasses resolve, `needs.existingIds` are in idlookup, `needs.freeNames`
+ *      are free; otherwise stage 'preflight'. Nothing is touched before this point;
+ *   3. flush, then beginUndoGroup (inUndoGroup, settle.ts);
+ *   4. create the clabject with createInstance (name, the potency slots that are set, both flags in the seed); `ok` and
+ *      `id` checked, and the id recorded at once, before any wait, so a failure later can delete it;
+ *   5. wait for its `features` slot, then create each field (name, potency and, for d = 0 attributes, the form's value);
+ *   6. wait for each slot, then write the references: `types` on the clabject and the fields, `type` on the attributes.
+ *      No `instances` or `owner` writes (0009 item 2);
+ *   7. placement: the optional `executorHooks.placeNewNode` (S7, §6.5); nothing until then;
+ *   8. before the group closes, every seeded and written slot reads back from the store (`slotsLanded`: attribute
+ *      values as text, references as their ids); then flush, 300 ms, flush, endUndoGroup;
+ *   9. a host failure after step 3: close the group, then delete what was created, in reverse, once its deferred
+ *      initialisation has run (T2.2 §6.4 method "delete"); stage 'host' with the number deleted.
+ * `executeAddLevel` and `executeAddAttribute` follow the same steps with one object.
  * One MLM operation runs at a time (C5): `runExclusive` refuses a second one with BUSY_MESSAGE.
+ * Combined from runs S5-M0 (lifecycle, placement hook, read-back of all writes) and S5-M2 (pure pre-flight with its
+ * messages, explicit reference read-back), 2026-12-07.
  */
 import { LPointerTargetable, store } from '../../../joiner';
 import type { DState } from '../../../joiner';
@@ -14,14 +28,17 @@ import { buildIndex } from '../../../model/mlm/deepIndex';
 import type { DeepIndex } from '../../../model/mlm/deepIndex';
 import { planAddAttribute, planAddLevel, planInstantiate } from '../../../model/mlm/plans';
 import type { PreflightNeeds, Refusal } from '../../../model/mlm/plans';
-import type { DeepModel, Id, StoredPotency } from '../../../model/mlm/types';
+import type { DeepModel, Id, Potency, StoredPotency } from '../../../model/mlm/types';
 import { readDeepModel } from './deepModelReader';
 import { pointerOf } from './mlmMarker';
-import { WAIT_MS, inUndoGroup, waitFor, waitForSlot } from './settle';
+import { flushCommit, inUndoGroup, waitFor, waitForSlot } from './settle';
 
 export type ExecResult =
     | { readonly ok: true; readonly created: readonly Id[] }
     | { readonly ok: false; readonly stage: 'plan' | 'preflight' | 'host'; readonly message: string; readonly cleanup?: { readonly deleted: number } };
+
+/** Optional hooks of the executor. `placeNewNode` is step 7 (placement, §6.5), set in slice S7; absent, nothing is placed. */
+export const executorHooks: { placeNewNode?: (modelId: Id, elementId: Id) => void | Promise<void> } = {};
 
 /** The message of every refusal and alert caused by a running operation (C5). */
 export const BUSY_MESSAGE = 'Another MLM operation is running.';
@@ -30,7 +47,7 @@ export const BUSY_MESSAGE = 'Another MLM operation is running.';
 
 let running = false;
 
-/** True while one of the six async MLM operations is running. */
+/** True while one of the async MLM operations is running. */
 export function isExecuting(): boolean {
     return running;
 }
@@ -49,6 +66,7 @@ export async function runExclusive(fn: () => Promise<ExecResult>): Promise<ExecR
 // ---------------------------------------------------------------- raw D-layer reads (pure)
 
 type Raw = Record<string, any>;
+type Seed = Record<string, string | number | boolean>;
 const arr = (x: unknown): unknown[] => (Array.isArray(x) ? x : []);
 const idsOf = (vals: unknown[] | undefined): Id[] => (vals ?? []).filter((x): x is string => typeof x === 'string' && x.length > 0);
 
@@ -125,77 +143,129 @@ export function preflightProblem(idlookup: Record<string, any>, modelId: Id, nee
     return null;
 }
 
-// ---------------------------------------------------------------- host helpers (not exported)
+// ---------------------------------------------------------------- host helpers
 
 const L = (id: Id): any => LPointerTargetable.fromPointer(id as never) as any;
 const idl = (): Raw => (store.getState() as unknown as { idlookup: Raw }).idlookup;
 const msgOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 const refused = (r: Refusal): ExecResult => ({ ok: false, stage: 'plan', message: r.message });
 
-/** Placement, architecture §5.2 step 7: does nothing until S7 (plan Task 23) replaces it. */
-const placeNewNode: (id: Id) => void = () => {};
-
 function deepNow(modelId: Id): { m: DeepModel; ix: DeepIndex } {
     const m = readDeepModel(store.getState() as DState, modelId);
     return { m, ix: buildIndex(m) };
 }
 
-/** Checks a createInstance result and waits until the new object is a DObject in idlookup (§5.2 step 4). */
-async function createdId(r: ReturnType<typeof createInstance>, what: string): Promise<Id> {
-    if (!r.ok || !r.id) throw new Error(`${what} was not created: ${(r as { reason?: string }).reason ?? 'the host created no instance'}`);
-    const id = r.id as Id;
-    await waitFor(`${what} (${id}) in idlookup`, () => idl()[id]?.className === 'DObject');
-    return id;
-}
-
-/** A reference write (`$slot.values = [ids]`, model/CLAUDE.md §9.3), after the slot resolves. */
-async function writeRef(id: Id, slot: string, targets: readonly Id[], pending: Array<[Id, string, readonly Id[]]>): Promise<void> {
-    await waitForSlot(id, slot);
-    L(id)['$' + slot].values = [...targets];
-    pending.push([id, slot, targets]);
-}
-
-/** Waits until every written reference reads back from the raw D-records (ids, falsy entries dropped). */
-async function readBack(pending: ReadonlyArray<[Id, string, readonly Id[]]>): Promise<void> {
-    await waitFor('the written references to read back', () => pending.every(([id, slot, targets]) => {
-        const got = idsOf(slotValues(idl(), id, slot));
-        return got.length === targets.length && targets.every((t, i) => got[i] === t);
-    }));
-}
-
-/**
- * Steps 3-9: runs body inside one undo group; an error in it is a host failure, cleaned up after the group has
- * closed by deleting the created objects in reverse order (§5.2 step 9; untested, C8).
- */
-async function hosted(made: Id[], body: () => Promise<void>): Promise<ExecResult> {
-    const fail: { msg: string | null } = { msg: null };
-    try {
-        await inUndoGroup(async () => {
-            try { await body(); } catch (e) { fail.msg = msgOf(e); }
-        });
-    } catch (e) {
-        if (fail.msg === null) fail.msg = msgOf(e);
+/** The names of the objects directly contained by `containerId` (a DModel's root objects, or an object's children), by
+ *  their father links (model/CLAUDE.md §3.6). */
+function namesIn(containerId: Id): string[] {
+    const lookup = idl();
+    const c = lookup[containerId];
+    if (c?.className === 'DModel') return ((c.objects ?? []) as Id[]).map((x) => lookup[x]?.name).filter((n): n is string => typeof n === 'string');
+    const out: string[] = [];
+    for (const d of Object.values(lookup) as Raw[]) {
+        if (d?.className === 'DObject' && lookup[d.father]?.className === 'DValue' && lookup[d.father]?.father === containerId && typeof d.name === 'string') out.push(d.name);
     }
-    if (fail.msg === null) return { ok: true, created: [...made] };
-    let deleted = 0;
-    for (const id of [...made].reverse()) {
-        try {
-            await waitFor(`${id} in idlookup for the cleanup`, () => !!idl()[id], WAIT_MS);
-            L(id).delete();
-            deleted++;
-        } catch { /* left for the known-limit report */ }
-    }
-    return { ok: false, stage: 'host', message: fail.msg, cleanup: { deleted } };
+    return out;
 }
 
-/** The potency slots of a stored potency that are set, as seed keys. */
-function potSeed(p: StoredPotency | null | undefined): Record<string, number> {
-    const out: Record<string, number> = {};
+/** The seed keys of a potency: only the slots that are set (a stored potency is all three or none, 0009 item 1). */
+function potSeed(p: Potency | StoredPotency | null | undefined): Seed {
+    const out: Seed = {};
     if (!p) return out;
     if (p.start !== null) out.start = p.start;
     if (p.end !== null) out.end = p.end;
     if (p.depth !== null) out.depth = p.depth;
     return out;
+}
+
+/** What an operation wrote and must read back before its group closes: slot name -> the first value (attributes, a
+ *  scalar) or the ids (references, an array). */
+export interface Written { readonly id: Id; readonly slots: Readonly<Record<string, unknown>> }
+
+/** True when every slot in `w` reads back as written: an attribute's first value (compared as text), or a reference's
+ *  ids, in order, with the falsy entries of the raw values dropped (model/CLAUDE.md §9.3: an unset single-valued
+ *  reference reads `[null]`). */
+export function readsBack(lookup: Record<string, any>, w: Written): boolean {
+    return Object.entries(w.slots).every(([slot, want]) => {
+        const have = slotValues(lookup as Raw, w.id, slot);
+        if (!have) return false;
+        if (Array.isArray(want)) {
+            const got = idsOf(have);
+            return got.length === want.length && want.every((t, i) => got[i] === t);
+        }
+        return have.length > 0 && String(have[0]) === String(want);
+    });
+}
+
+const LANDED_MS = 10000;
+
+/** Waits until all of `ws` read back from the store. Jjodel writes a new object's seeded slots in a deferred
+ *  initialisation that can run after the creating call has returned (measured in run S5-M0: a new clabject's name
+ *  slot was still empty when createTopClabject returned, and the next Instantiate copied the empty name; S5-M2
+ *  measured ~600 ms), so without this wait they land after the group as a second undo entry. */
+export async function slotsLanded(ws: readonly Written[], timeoutMs = LANDED_MS): Promise<void> {
+    await flushCommit();
+    await waitFor('the new elements and their slots to read back from the store', () => ws.every((w) => readsBack(idl(), w)), timeoutMs);
+}
+
+/** The writes of the running operation (one at a time, runExclusive). */
+let written: Written[] = [];
+
+/** Steps 4 and 5: one createInstance whose `ok` and `id` are checked (T2.1 B.6); the id is recorded at once. Throws on a
+ *  host failure. */
+function create(modelId: Id, cls: string, ownerId: Id | null, childKey: string | null, seed: Seed, created: Id[]): Id {
+    const r = createInstance(modelId, cls, ownerId, childKey, seed);
+    if (!r.ok || !r.id) throw new Error(`Jjodel did not create the ${cls} '${String(seed.name ?? '')}' (${r.reason ?? 'no reason given'}).`);
+    created.push(r.id);
+    written.push({ id: r.id, slots: seed });
+    return r.id;
+}
+
+/** Waits for `L(id)['$' + slot]`; throws with a message when it does not appear. */
+async function slotReady(id: Id, slot: string, what = `'${id}'`): Promise<void> {
+    if (!(await waitForSlot(id, slot))) throw new Error(`The slot '${slot}' of ${what} did not appear.`);
+}
+
+/** Step 6: a reference write (`$slot.values = [ids]`, model/CLAUDE.md §9.3), after the slot resolves; read back later. */
+async function writeRef(id: Id, slot: string, ids: readonly Id[]): Promise<void> {
+    await slotReady(id, slot);
+    L(id)['$' + slot].values = [...ids];
+    written.push({ id, slots: { [slot]: [...ids] } });
+}
+
+/** Step 9: deletes the created objects in reverse, each once its deferred initialisation has run (T2.2 §6.4). */
+export async function rollback(created: readonly Id[]): Promise<number> {
+    let deleted = 0;
+    for (const id of [...created].reverse()) {
+        if (!idl()[id]) continue;
+        await waitForSlot(id, 'name');
+        await flushCommit();
+        try {
+            L(id).delete();
+            deleted++;
+        } catch (e) {
+            console.warn('[mlm] rollback: could not delete', id, e);
+        }
+    }
+    await flushCommit();
+    return deleted;
+}
+
+/** Steps 3 to 9 around `build`, which records every id it creates. Before the group closes, everything the build wrote
+ *  reads back from the store, so the next operation plans on it and nothing lands after the group. */
+async function carryOut(build: (created: Id[]) => Promise<void>): Promise<ExecResult> {
+    const created: Id[] = [];
+    written = [];
+    try {
+        await inUndoGroup(async () => {
+            await build(created);
+            await slotsLanded(written);
+        });
+    } catch (e) {
+        const deleted = await rollback(created);
+        return { ok: false, stage: 'host', message: msgOf(e), cleanup: { deleted } };
+    }
+    return { ok: true, created };
 }
 
 // ---------------------------------------------------------------- the three operations
@@ -211,32 +281,22 @@ export function executeInstantiate(modelId: Id, req: { typeId: Id; targetModelId
         const problem = preflightProblem(idl(), modelId, plan.needs, dataTypeNames);
         if (problem) return { ok: false, stage: 'preflight', message: problem };
 
-        const made: Id[] = [];
-        return hosted(made, async () => {
+        return carryOut(async (created) => {
             const c = plan.clabject;
-            const cid = await createdId(createInstance(modelId, 'Clabject', plan.targetModelId, 'elements', {
-                name: c.name, start: c.pot.start, end: c.pot.end, depth: c.pot.depth, isAbstract: false, isMultiType: false,
-            }), `clabject '${c.name}'`);
-            made.push(cid);
-            await waitForSlot(cid, 'features');
-            const fieldIds: Id[] = [];
-            for (const f of plan.fields) {
-                const fid = await createdId(createInstance(modelId, f.cls, cid, 'features', {
-                    name: f.name, start: f.pot.start, end: f.pot.end, depth: f.pot.depth,
-                    ...(f.value !== undefined ? { value: f.value } : {}),
-                }), `field '${f.name}'`);
-                made.push(fid);
-                fieldIds.push(fid);
+            const cid = create(modelId, 'Clabject', plan.targetModelId, 'elements', { name: c.name, ...potSeed(c.pot), isAbstract: false, isMultiType: false }, created);
+            await slotReady(cid, 'features', `'${c.name}'`);
+            const fields = plan.fields.map((f) => ({
+                f,
+                id: create(modelId, f.cls, cid, 'features', {
+                    name: f.name, ...potSeed(f.pot), ...(f.cls === 'Attribute' && f.value !== undefined ? { value: f.value } : {}),
+                }, created),
+            }));
+            await writeRef(cid, 'types', [plan.typeId]);
+            for (const { f, id } of fields) {
+                await writeRef(id, 'types', [f.typeOf]);
+                if (f.cls === 'Attribute' && f.dataType) await writeRef(id, 'type', [f.dataType]);
             }
-            const pending: Array<[Id, string, readonly Id[]]> = [];
-            await writeRef(cid, 'types', [plan.typeId], pending);
-            for (let i = 0; i < plan.fields.length; i++) {
-                const f = plan.fields[i];
-                await writeRef(fieldIds[i], 'types', [f.typeOf], pending);
-                if (f.dataType) await writeRef(fieldIds[i], 'type', [f.dataType], pending);
-            }
-            await readBack(pending);
-            placeNewNode(cid);
+            await executorHooks.placeNewNode?.(modelId, cid);
         });
     });
 }
@@ -250,16 +310,11 @@ export function executeAddLevel(modelId: Id, req: { typeModelId: Id; name?: stri
         const problem = preflightProblem(idl(), modelId, plan.needs);
         if (problem) return { ok: false, stage: 'preflight', message: problem };
 
-        const made: Id[] = [];
-        return hosted(made, async () => {
-            const lid = await createdId(createInstance(modelId, 'Model', null, null, {
-                name: plan.name, level: plan.level, ...potSeed(plan.pot),
-            }), `level '${plan.name}'`);
-            made.push(lid);
-            const pending: Array<[Id, string, readonly Id[]]> = [];
-            await writeRef(lid, 'types', [plan.typeModelId], pending);
-            await readBack(pending);
-            placeNewNode(lid);
+        return carryOut(async (created) => {
+            // A root object of the M1 model, as the builder creates O0 (createAdapter.ts:491-497): its container is null.
+            const lid = create(modelId, 'Model', null, null, { name: plan.name, level: plan.level, ...potSeed(plan.pot) }, created);
+            await writeRef(lid, 'types', [plan.typeModelId]);
+            await executorHooks.placeNewNode?.(modelId, lid);
         });
     });
 }
@@ -273,25 +328,20 @@ export function executeAddAttribute(modelId: Id, req: { ownerId: Id; name: strin
         const problem = preflightProblem(idl(), modelId, plan.needs, { [plan.dataType]: plan.name });
         if (problem) return { ok: false, stage: 'preflight', message: problem };
 
-        // FR-4.4 / G-Q1: a duplicate name is created (WF-17 reports it). Jjodel's create refuses an explicit name already
-        // used in the container (R-S1-2, LModelElement.tsx get_addObject), so a taken name is created unnamed and then
-        // written to the name slot, whose slot -> name propagation is a direct field write (Elias C15, 04-implementation.md).
-        const taken = idsOf(slotValues(idl(), plan.ownerId, 'features')).some((f) => nameOf(idl(), f) === plan.name);
-        const made: Id[] = [];
-        return hosted(made, async () => {
-            await waitForSlot(plan.ownerId, 'features');
-            const aid = await createdId(createInstance(modelId, 'Attribute', plan.ownerId, 'features', {
-                ...(taken ? {} : { name: plan.name }), ...potSeed(plan.pot),
-            }), `attribute '${plan.name}'`);
-            made.push(aid);
+        return carryOut(async (created) => {
+            await slotReady(plan.ownerId, 'features');
+            // FR-4.4: a field name the owner already uses is allowed (WF-17 reports it), but Jjodel's create refuses an
+            // explicit name already used in the container (R-S1-2, LModelElement.tsx get_addObject). Such a field is
+            // created without a name and its name slot is written in the same group; the slot -> name propagation is a
+            // direct field write (model/CLAUDE.md §3.12) (Elias: S5-M0 C5, S5-M2 C15).
+            const taken = namesIn(plan.ownerId).includes(plan.name);
+            const aid = create(modelId, 'Attribute', plan.ownerId, 'features', { ...(taken ? {} : { name: plan.name }), ...potSeed(plan.pot) }, created);
             if (taken) {
-                await waitForSlot(aid, 'name');
+                await slotReady(aid, 'name', `the new attribute '${plan.name}'`);
                 L(aid).$name.value = plan.name;
-                await waitFor(`the name of attribute ${aid} to read back`, () => slotValues(idl(), aid, 'name')?.[0] === plan.name);
+                written.push({ id: aid, slots: { name: plan.name } });
             }
-            const pending: Array<[Id, string, readonly Id[]]> = [];
-            await writeRef(aid, 'type', [plan.dataType], pending);
-            await readBack(pending);
+            await writeRef(aid, 'type', [plan.dataType]);
         });
     });
 }

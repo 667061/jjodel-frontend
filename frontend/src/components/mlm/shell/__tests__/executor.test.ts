@@ -33,7 +33,7 @@ vi.mock('../../../editor-v2/utils/canvasSelection', () => stubs.make());
 vi.mock('../../../editor-v2/sync/canvasToJjom', () => stubs.make());
 vi.mock('../settle', () => stubs.make());
 
-import { BUSY_MESSAGE, isExecuting, preflightProblem, runExclusive, type ExecResult } from '../executor';
+import { BUSY_MESSAGE, isExecuting, preflightProblem, readsBack, runExclusive, type ExecResult } from '../executor';
 
 // ---------------------------------------------------------------- fixture: a deep model in D-layer shape
 
@@ -134,6 +134,46 @@ describe('preflightProblem (design §9.2; statement 17)', () => {
         preflightProblem(idl, 'm1', instNeeds('Frame134123'), DT_NAMES);
         preflightProblem(idl, 'm1', instNeeds(), DT_NAMES);
         expect(JSON.stringify(idl)).toBe(before);
+    });
+});
+
+// ---------------------------------------------------------------- readsBack (the read-back before the group closes)
+
+describe('readsBack (S5 combined: M0 read-back of every write, with M2 reference read-back)', () => {
+    it('basic: seeded attribute slots read back as text (numbers and booleans compared as strings)', () => {
+        const idl = project();
+        expect(readsBack(idl, { id: 'Component', slots: { name: 'Component', start: 1, end: 1, depth: 3 } })).toBe(true);
+        expect(readsBack(idl, { id: 'Component', slots: { depth: '3' } })).toBe(true);
+    });
+
+    it('edge: an attribute slot that is still empty, holds another value, or does not exist does not read back', () => {
+        const idl = project();
+        expect(readsBack(idl, { id: 'RocketA1XL.serialNumber', slots: { value: 's1' } })).toBe(false);
+        expect(readsBack(idl, { id: 'Component', slots: { depth: 2 } })).toBe(false);
+        expect(readsBack(idl, { id: 'Component', slots: { noSuchSlot: 1 } })).toBe(false);
+        expect(readsBack(idl, { id: 'Pointer_S5_gone', slots: { name: 'x' } })).toBe(false);
+    });
+
+    it('basic: a reference reads back when its ids are the written ones, in order', () => {
+        const idl = project();
+        expect(readsBack(idl, { id: 'RacingFrame', slots: { types: ['Component'] } })).toBe(true);
+        expect(readsBack(idl, { id: 'RocketA1XL.serialNumber', slots: { type: ['prim/EString'] } })).toBe(true);
+    });
+
+    it('edge: model/CLAUDE.md §9.3: falsy raw entries ([null] of an unset single-valued reference) are dropped before comparing', () => {
+        const idl = project();
+        (idl['RacingFrame#types'] as Record<string, unknown>).values = [null, 'Component'];
+        expect(readsBack(idl, { id: 'RacingFrame', slots: { types: ['Component'] } })).toBe(true);
+        (idl['RacingFrame#types'] as Record<string, unknown>).values = [null];
+        expect(readsBack(idl, { id: 'RacingFrame', slots: { types: ['Component'] } })).toBe(false);
+    });
+
+    it('edge: another target, a missing or an extra id, or another order does not read back', () => {
+        const idl = project();
+        expect(readsBack(idl, { id: 'RacingFrame', slots: { types: ['RocketA1XL'] } })).toBe(false);
+        expect(readsBack(idl, { id: 'RacingFrame', slots: { types: ['Component', 'RocketA1XL'] } })).toBe(false);
+        (idl['RacingFrame#types'] as Record<string, unknown>).values = ['RocketA1XL', 'Component'];
+        expect(readsBack(idl, { id: 'RacingFrame', slots: { types: ['Component', 'RocketA1XL'] } })).toBe(false);
     });
 });
 
