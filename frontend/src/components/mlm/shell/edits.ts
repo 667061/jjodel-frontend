@@ -26,7 +26,7 @@ import { readDeepModel } from './deepModelReader';
 import { pointerOf } from './mlmMarker';
 import { BUSY_MESSAGE, executorHooks, isExecuting, preflightProblem, rollback, runExclusive, slotsLanded } from './executor';
 import type { ExecResult } from './executor';
-import { flushCommit, inUndoGroup, untilQuiet, waitFor, waitForSlot } from './settle';
+import { flushCommit, inUndoGroup, waitFor, waitForSlot } from './settle';
 
 // ---------------------------------------------------------------- helpers (not exported)
 
@@ -345,8 +345,8 @@ export function vertexOf(elementId: Id): Id | null {
  *   (Elias C19: its `.delete()` leaves the DEnumLiteral records);
  * - every DVertex of a deleted element is deleted too (the element's `.delete()` leaves them; S5-M2 C22; one graph per
  *   deep model is a known limit: the edges of a vertex in a second graph are not deleted).
- * Before the group closes the store must have been quiet (`untilQuiet`), so the canvas's own writes after the delete
- * join this undo entry. A refusal and a cancel return stage 'plan' and change nothing.
+ * The group then closes as every operation's does (flush, 300 ms, flush), with no wait for a quiet store (see the end
+ * of the body: #158). A refusal and a cancel return stage 'plan' and change nothing.
  */
 export function deleteWithCascade(modelId: Id, ids: readonly Id[], confirm: (s: DeletePlan['summary'], names: readonly string[]) => Promise<boolean>): Promise<ExecResult> {
     return runExclusive(async () => {
@@ -392,8 +392,11 @@ export function deleteWithCascade(modelId: Id, ids: readonly Id[], confirm: (s: 
                 L(v)?.delete();
                 if (!(await goneWithin(v))) throw new Error(`Jjodel did not delete the vertex ${v}.`);
             }
-            // The canvas's own writes after the delete join this undo entry (S5-M0 review fix pass).
-            await untilQuiet();
+            // No untilQuiet here (planning measurement #158, measured 2026-12-07 on :3079): it kept the group open for at
+            // least 600 ms after the last store change, and a user's clicks restarted it, while the undo history stayed
+            // quiet; a Ctrl+Z pressed in that window was applied inside the open group (busyAtUndo true) and undid only
+            // part of the delete. The canvas writes that S5-M0's untilQuiet waited for (its BUG-2) came from the vertices
+            // M0 left behind; the vertices are deleted above, inside the group.
         });
     });
 }

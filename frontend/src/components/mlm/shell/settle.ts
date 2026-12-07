@@ -55,9 +55,9 @@ export async function flushCommit(): Promise<void> {
     await sleep(0);
 }
 
-/** Resolves once the store has not changed for `quietMs` (after a flush), or after `maxMs`. Used before a delete's undo
- *  group closes: the canvas reacts to a delete with writes of its own, and one that lands after the group closed
- *  became a second history entry, so one Ctrl+Z undid it instead of the delete (measured in run S5-M0). */
+/** Resolves once the store has not changed for `quietMs` (after a flush), or after `maxMs`. S5-M0 used it before a
+ *  delete's undo group closed (its BUG-2). Not called inside an undo group any more: it keeps the group open while the
+ *  undo history is quiet, so a user's Ctrl+Z lands inside the group (planning measurement #158, 2026-12-07). */
 export async function untilQuiet(quietMs = 600, maxMs = 5000): Promise<void> {
     await flushCommit();
     const st = store as unknown as { getState(): unknown; subscribe(f: () => void): () => void };
