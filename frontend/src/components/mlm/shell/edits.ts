@@ -1,10 +1,16 @@
 /**
- * MLM edits and enumerations (thesis plan Task 18; architecture §5.3; design 02-design.md §4, §9.3).
- * Single-gesture edits (`setPotency`, `setValue`, `setFlag`, `rename`, `setDataType`) and `setLiterals` are one
- * synchronous call each: while an MLM operation runs they change nothing and show U.alert('w', BUSY_MESSAGE) (C5);
- * an id that does not resolve to an element changes nothing (C4); otherwise they write what they are given.
- * `createTopClabject` and `addEnumeration` are async operations under the executor's lock, each one undo entry.
+ * MLM edits, enumerations and the cascade delete (thesis plan Tasks 18 and 19; architecture §5.3).
+ *
+ * Single-gesture edits (`setPotency`, `setValue`, `setFlag`, `rename`, `setDataType`) are one synchronous call each,
+ * plain L-proxy writes that land in one 300 ms commit and form one undo delta (§5.3). While an MLM operation runs they
+ * change nothing and show U.alert('w', BUSY_MESSAGE) (C5); an id that does not resolve to an element, or a data type
+ * that is not in the project, changes nothing (C4); otherwise they write what they are given.
  * Reference slots are written `$slot.values = [id]`, attribute slots `$slot.value = v` (model/CLAUDE.md §9.3).
+ * `createTopClabject`, `addEnumeration`, `setLiterals` and `deleteWithCascade` are async operations under the
+ * executor's lock (`runExclusive`), each one undo entry (`inUndoGroup`).
+ * Enumerations are E1 (decision 0008): a Jjodel `DEnumerator` in the deep model's `mlmTypes` package, listed in the
+ * `ownedEnumerations` of the level that defines it.
+ * Combined from runs S5-M0 and S5-M2 (2026-12-07, Elias's file-by-file review).
  */
 import { LPointerTargetable, store } from '../../../joiner';
 import type { DState } from '../../../joiner';
@@ -18,9 +24,9 @@ import type { DeletePlan, Refusal } from '../../../model/mlm/plans';
 import type { DeepModel, Id, StoredPotency } from '../../../model/mlm/types';
 import { readDeepModel } from './deepModelReader';
 import { pointerOf } from './mlmMarker';
-import { BUSY_MESSAGE, isExecuting, preflightProblem, runExclusive } from './executor';
+import { BUSY_MESSAGE, executorHooks, isExecuting, preflightProblem, rollback, runExclusive, slotsLanded } from './executor';
 import type { ExecResult } from './executor';
-import { WAIT_MS, flushCommit, inUndoGroup, waitFor, waitForSlot } from './settle';
+import { flushCommit, inUndoGroup, untilQuiet, waitFor, waitForSlot } from './settle';
 
 // ---------------------------------------------------------------- helpers (not exported)
 
@@ -30,6 +36,7 @@ const idsOf = (vals: unknown): Id[] => arr(vals).filter((x): x is string => type
 const L = (id: Id): any => LPointerTargetable.fromPointer(id as never) as any;
 const idl = (): Raw => (store.getState() as unknown as { idlookup: Raw }).idlookup;
 const msgOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+const refuse = (message: string): ExecResult => ({ ok: false, stage: 'plan', message });
 
 /** The raw values of the slot `slot` of object `objId`, or undefined. */
 function slotValues(objId: Id, slot: string): unknown[] | undefined {
@@ -63,37 +70,27 @@ function busy(): boolean {
     return true;
 }
 
-/** Writes an attribute slot; null clears it. The clear is `value = undefined`: `values = []` leaves an attribute slot's
- *  value in place (measured 2026-12-01, 04-implementation.md), as it does a reference slot's (model/CLAUDE.md §9.3). */
+/** Writes an attribute slot; null clears it with `value = null` (stored as `[null]`, read as no value; measured in run
+ *  S5-M0). `values = []` leaves an attribute slot's value in place (measured in runs S5-M0 and S5-M2). */
 function writeAttr(slot: any, v: unknown): void {
-    if (v === null || v === undefined) slot.value = undefined;
-    else slot.value = v;
+    slot.value = v === undefined ? null : v;
 }
 
 function deepNow(modelId: Id): DeepModel {
     return readDeepModel(store.getState() as DState, modelId);
 }
 
-/** Runs body in one undo group; on an error, deletes what was made (reverse order) after the group has closed (§5.2 step 9). */
-async function hosted(made: Id[], body: () => Promise<void>): Promise<ExecResult> {
-    const fail: { msg: string | null } = { msg: null };
+/** One undo entry for `build`, which records every id it creates at once; on a host failure the group is closed and
+ *  the created objects are deleted in reverse once initialised (the executor's step 9). */
+async function carryOut(build: (created: Id[]) => Promise<void>): Promise<ExecResult> {
+    const created: Id[] = [];
     try {
-        await inUndoGroup(async () => {
-            try { await body(); } catch (e) { fail.msg = msgOf(e); }
-        });
+        await inUndoGroup(() => build(created));
     } catch (e) {
-        if (fail.msg === null) fail.msg = msgOf(e);
+        const deleted = await rollback(created);
+        return { ok: false, stage: 'host', message: msgOf(e), cleanup: { deleted } };
     }
-    if (fail.msg === null) return { ok: true, created: [...made] };
-    let deleted = 0;
-    for (const id of [...made].reverse()) {
-        try {
-            await waitFor(`${id} in idlookup for the cleanup`, () => !!idl()[id], WAIT_MS);
-            L(id).delete();
-            deleted++;
-        } catch { /* left for the known-limit report */ }
-    }
-    return { ok: false, stage: 'host', message: fail.msg, cleanup: { deleted } };
+    return { ok: true, created };
 }
 
 // ---------------------------------------------------------------- single-gesture edits
@@ -108,7 +105,7 @@ export function setPotency(id: Id, p: StoredPotency): void {
     writeAttr(slots[2], p.depth);
 }
 
-/** Stores the string exactly; null clears the value. */
+/** Stores the string exactly (D2); null clears the value. */
 export function setValue(attributeId: Id, value: string | null): void {
     if (busy()) return;
     const slot = slotOf(attributeId, 'value');
@@ -127,7 +124,7 @@ export function setFlag(clabjectId: Id, flag: 'isAbstract' | 'isMultiType', on: 
 /**
  * Stores the name (also on a DEnumerator). A name a sibling already uses is written as given (C4, C16): Jjodel's rename
  * refuses it (R-S1-2, `LObject.set_name`), so it is written to the name slot, whose slot -> name propagation is a direct
- * field write (model/CLAUDE.md §3.12), as executeAddAttribute does for a taken name (C15).
+ * field write (model/CLAUDE.md §3.12), as executeAddAttribute does for a taken name (C15). WF-17 reports duplicates.
  */
 export function rename(id: Id, name: string): void {
     if (busy()) return;
@@ -142,7 +139,7 @@ export function rename(id: Id, name: string): void {
     else L(id).name = name;
 }
 
-/** Points the attribute's type at dataType (a primitive classifier or a DEnumerator id). */
+/** Points the attribute's type at dataType (a primitive classifier or a DEnumerator id); an id not in the project changes nothing. */
 export function setDataType(attributeId: Id, dataType: Id): void {
     if (busy()) return;
     const slot = slotOf(attributeId, 'type');
@@ -150,43 +147,39 @@ export function setDataType(attributeId: Id, dataType: Id): void {
     slot.values = [dataType];
 }
 
-// ---------------------------------------------------------------- top clabjects (C10)
+// ---------------------------------------------------------------- top clabjects (FR-3; C10)
 
-const refuse = (message: string): Refusal => ({ ok: false, rule: 'R-INST-2', message });
+const refusal = (message: string): Refusal => ({ ok: false, rule: 'R-INST-2', message });
 
-/** Pure: null when a top clabject named req.name may be created on req.levelId; otherwise the refusal. */
+/** Pure: null when a top clabject named req.name may be created on req.levelId; otherwise the refusal (S5-M2 C10). */
 export function planTopClabject(m: DeepModel, req: { levelId: Id; name: string }): Refusal | null {
     const lv = m.elements.get(req.levelId);
-    if (!lv || lv.cls !== 'Model') return refuse(`'${lv?.name ?? req.levelId}' is not a level (R-INST-2)`);
-    if (req.name.trim() === '') return refuse(`A new clabject needs a name (R-INST-2)`);
+    if (!lv || lv.cls !== 'Model') return refusal(`'${lv?.name ?? req.levelId}' is not a level (R-INST-2)`);
+    if (req.name.trim() === '') return refusal('A new clabject needs a name (R-INST-2)');
     const names = lv.elements.map((x) => m.elements.get(x)?.name);
-    if (names.includes(req.name)) return refuse(`'${lv.name}' already has an element named '${req.name}' (R-INST-2)`);
+    if (names.includes(req.name)) return refusal(`'${lv.name}' already has an element named '${req.name}' (R-INST-2)`);
     return null;
 }
 
-/** Creates an untyped clabject on req.levelId; potency stored only when pot is given, isAbstract only when given. */
+/** FR-3: an untyped clabject on a level, with an optional potency (stored only when given) and isAbstract (R-LVL-1, R-TYP-5). */
 export function createTopClabject(modelId: Id, req: { levelId: Id; name: string; pot?: StoredPotency; isAbstract?: boolean }): Promise<ExecResult> {
     return runExclusive(async () => {
-        const refusal = planTopClabject(deepNow(modelId), req);
-        if (refusal) return { ok: false, stage: 'plan', message: refusal.message };
-        const problem = preflightProblem(idl(), modelId, { metaclasses: ['Clabject'], freeNames: [], existingIds: [req.levelId] });
+        const r0 = planTopClabject(deepNow(modelId), req);
+        if (r0) return refuse(r0.message);
+        const problem = preflightProblem(idl(), modelId, { metaclasses: ['Clabject'], freeNames: [{ containerId: req.levelId, names: [req.name] }], existingIds: [req.levelId] });
         if (problem) return { ok: false, stage: 'preflight', message: problem };
-
-        const seed: Record<string, string | number | boolean> = { name: req.name };
+        const seed: Record<string, string | number | boolean> = { name: req.name, isAbstract: !!req.isAbstract, isMultiType: false };
         if (req.pot) for (const k of ['start', 'end', 'depth'] as const) if (req.pot[k] !== null) seed[k] = req.pot[k] as number;
-        if (req.isAbstract !== undefined) seed.isAbstract = req.isAbstract;
-        const made: Id[] = [];
-        return hosted(made, async () => {
-            await waitForSlot(req.levelId, 'elements');
+        return carryOut(async (created) => {
+            if (!(await waitForSlot(req.levelId, 'elements'))) throw new Error(`The slot 'elements' of '${req.levelId}' did not appear.`);
             const r = createInstance(modelId, 'Clabject', req.levelId, 'elements', seed);
-            if (!r.ok || !r.id) throw new Error(`clabject '${req.name}' was not created: ${(r as { reason?: string }).reason ?? 'the host created no instance'}`);
+            if (!r.ok || !r.id) throw new Error(`Jjodel did not create the Clabject '${req.name}' (${r.reason ?? 'no reason given'}).`);
             const id = r.id as Id;
-            await waitFor(`clabject '${req.name}' (${id}) in idlookup`, () => idl()[id]?.className === 'DObject');
-            made.push(id);
-            // createInstance writes the seeded slots in a later deferral (measured ~600 ms after the create); read them
-            // back before the group closes, or they land after it as a second undo entry (statement 23).
-            await waitFor(`the seeded slots of clabject '${req.name}' to read back`, () =>
-                Object.entries(seed).every(([k, v]) => slotValues(id, k)?.[0] === v || String(slotValues(id, k)?.[0]) === String(v)));
+            created.push(id);
+            await executorHooks.placeNewNode?.(modelId, id);
+            // createInstance writes the seeded slots in a later deferral: read them back before the group closes, or they
+            // land after it as a second undo entry, and the next operation plans on an empty name (S5-M0 BUG-1).
+            await slotsLanded([{ id, slots: seed }]);
         });
     });
 }
@@ -204,105 +197,162 @@ export function literalsProblem(enumName: string, literals: readonly string[]): 
 
 /** The literal ids of an enumerator, in order (raw). */
 const literalIds = (enumId: Id): Id[] => idsOf(idl()[enumId]?.literals);
+/** The literal names of an enumerator, in order (raw). */
+const literalNames = (enumId: Id): Array<string | undefined> => literalIds(enumId).map((l) => idl()[l]?.name);
+/** The enumerators of a package (DEnumerator records whose father is the package; model/CLAUDE.md §3.6). */
+const enumeratorsOf = (pkg: Id): Id[] => Object.keys(idl()).filter((k) => idl()[k]?.className === 'DEnumerator' && idl()[k]?.father === pkg);
 
 /** Creates a DEnumerator req.name with req.literals (in order) in the 'mlmTypes' package and appends it to the level's ownedEnumerations. */
 export function addEnumeration(modelId: Id, req: { levelId: Id; name: string; literals: readonly string[] }): Promise<ExecResult> {
     return runExclusive(async () => {
         const m = deepNow(modelId);
         const plan = planAddEnumeration(m, buildIndex(m), req);
-        if (!plan.ok) return { ok: false, stage: 'plan', message: plan.message };
-        if (!idl()[plan.levelId]) return { ok: false, stage: 'preflight', message: `'${plan.levelId}' is not in the project.` };
+        if (!plan.ok) return refuse(plan.message);
         const pkg = idsOf(idl()[modelId]?.packages).find((p) => idl()[p]?.className === 'DPackage' && idl()[p]?.name === MLM_TYPES_PACKAGE);
         if (!pkg) return { ok: false, stage: 'preflight', message: `The deep model has no '${MLM_TYPES_PACKAGE}' package.` };
+        const problem = preflightProblem(idl(), modelId, { metaclasses: [], freeNames: [], existingIds: [plan.levelId, pkg] });
+        if (problem) return { ok: false, stage: 'preflight', message: problem };
 
-        const made: Id[] = [];
-        return hosted(made, async () => {
-            // The package's forward list may lag (model/CLAUDE.md §3.6): find the new enumerator by father and name.
-            const enumsOfPkg = (): Id[] => Object.keys(idl()).filter((k) => idl()[k]?.className === 'DEnumerator' && idl()[k]?.father === pkg);
-            const before = new Set(enumsOfPkg());
-            if (!L(pkg).addEnumerator(plan.name)) throw new Error(`the host refused the enumerator '${plan.name}'`);
-            const enumId = await waitFor(`enumerator '${plan.name}'`, () => enumsOfPkg().find((k) => !before.has(k) && idl()[k]?.name === plan.name));
-            made.push(enumId);
+        return carryOut(async (created) => {
+            const before = new Set(enumeratorsOf(pkg));
+            if (!L(pkg).addEnumerator(plan.name)) throw new Error(`The host refused the enumerator '${plan.name}'.`);
+            const enumId = await waitFor(`enumerator '${plan.name}'`, () => enumeratorsOf(pkg).find((k) => !before.has(k) && idl()[k]?.name === plan.name));
+            created.push(enumId);
             for (const lit of plan.literals) {
                 const n = literalIds(enumId).length;
-                if (!L(enumId).addLiteral(lit)) throw new Error(`the host refused the literal '${lit}'`);
+                if (!L(enumId).addLiteral(lit)) throw new Error(`The host refused the literal '${lit}'.`);
                 const lid = await waitFor(`literal '${lit}' of '${plan.name}'`, () => {
                     const ls = literalIds(enumId);
                     return ls.length === n + 1 && idl()[ls[n]]?.name === lit ? ls[n] : undefined;
                 });
-                made.push(lid);
+                created.push(lid);
             }
-            await waitForSlot(plan.levelId, 'ownedEnumerations');
+            if (!(await waitForSlot(plan.levelId, 'ownedEnumerations'))) throw new Error(`The slot 'ownedEnumerations' of '${plan.levelId}' did not appear.`);
             const owned = [...idsOf(slotValues(plan.levelId, 'ownedEnumerations')), enumId];
             L(plan.levelId).$ownedEnumerations.values = owned;
-            await waitFor(`ownedEnumerations of '${plan.levelId}' to read back`, () => {
-                const got = idsOf(slotValues(plan.levelId, 'ownedEnumerations'));
-                return got.length === owned.length && owned.every((x, i) => got[i] === x);
-            });
+            await slotsLanded([{ id: plan.levelId, slots: { ownedEnumerations: owned } }]);
         });
     });
 }
 
-/** Makes the enumerator's literals exactly `literals`, in order (positional replace). */
-export function setLiterals(enumeratorId: Id, literals: readonly string[]): void {
-    if (busy()) return;
-    const rec = typeof enumeratorId === 'string' ? idl()[enumeratorId] : undefined;
-    if (rec?.className !== 'DEnumerator') return;
-    const problem = literalsProblem(String(rec.name ?? ''), literals);
-    if (problem) { U.alert('w', problem); return; }
-    void replaceLiterals(enumeratorId, [...literals]).catch((e) => U.alert('w', msgOf(e)));
+/** How long one literal step may take to read back, in ms. */
+const LITERAL_WAIT_MS = 5000;
+
+/**
+ * The positional replace of setLiterals, in two passes so that no rename asks for a name another literal of the
+ * enumerator still has (Jjodel's rename and addLiteral refuse it, `nameUniqueness.ts`; S5-M2 review F1, Elias C20):
+ * the surplus literals are deleted (from the end), every kept literal whose name changes gets a unique temporary name,
+ * then its target name; the missing ones are added at the end. Every step reads back before the next. Kept literals
+ * keep their ids. New literal ids are pushed to `created` when given. Throws when a step does not land.
+ */
+async function replaceLiterals(enumeratorId: Id, literals: readonly string[], created?: Id[]): Promise<void> {
+    const until = (what: string, ok: () => boolean) => waitFor(what, () => ok() || undefined, LITERAL_WAIT_MS);
+    const current = literalIds(enumeratorId);
+    for (const extra of [...current.slice(literals.length)].reverse()) {
+        L(extra).delete();
+        await flushCommit();
+        await until(`the delete of literal ${extra}`, () => !idl()[extra]);
+    }
+    const kept = current.slice(0, literals.length);
+    const changing = kept.map((x, i) => ({ x, to: literals[i] })).filter(({ x, to }) => idl()[x]?.name !== to);
+    const stamp = Date.now().toString(36);
+    for (const [k, { x }] of changing.entries()) {
+        const tmp = `__mlm_literal_${stamp}_${k}`;
+        L(x).name = tmp;
+        await flushCommit();
+        await until(`the temporary name of literal ${x}`, () => idl()[x]?.name === tmp);
+    }
+    for (const { x, to } of changing) {
+        L(x).name = to;
+        await flushCommit();
+        await until(`the literal ${to}`, () => idl()[x]?.name === to);
+    }
+    for (const to of literals.slice(kept.length)) {
+        if (!L(enumeratorId).addLiteral(to)) throw new Error(`The host refused the literal '${to}'.`);
+        await flushCommit();
+        const id = await waitFor(`the new literal ${to}`, () => literalIds(enumeratorId).find((x) => idl()[x]?.name === to && !kept.includes(x)), LITERAL_WAIT_MS);
+        created?.push(id);
+    }
+    const now = literalNames(enumeratorId);
+    if (JSON.stringify(now) !== JSON.stringify(literals)) throw new Error(`The literals are ${JSON.stringify(now)}, not ${JSON.stringify(literals)}.`);
 }
 
 /**
- * The positional replace of setLiterals in two passes (Elias C20). Jjodel's rename refuses a name a sibling literal still
- * has, and it checks the committed store, so: pass 1 renames the kept literals whose name changes to temporary unique
- * names and deletes the surplus ones (from the end); once that is committed, pass 2 renames them to their targets and
- * adds the extra literals. Literal ids of kept positions are kept.
+ * E1 literal editing (0008): makes the enumerator's literals exactly `literals`, in order, as one MLM operation in one
+ * undo group (Elias: S5-M0 C8, S5-M2 C20; the §5.3 signature was `void`). Refused like addEnumeration (stage 'plan'):
+ * no literal, an empty or a duplicate literal, or an id that is no enumerator. If a step fails part-way, the group is
+ * closed and the previous literal names and order are restored by the same two-pass replace (Elias, 2026-12-07);
+ * literals that the failed step had deleted come back with new ids. The result is then stage 'host'.
  */
-async function replaceLiterals(enumeratorId: Id, literals: readonly string[]): Promise<void> {
-    const E = literalIds(enumeratorId);
-    const common = Math.min(E.length, literals.length);
-    const renames: Array<[Id, string, string]> = [];
-    const tag = Date.now().toString(36);
-    for (let i = 0; i < common; i++) if (idl()[E[i]]?.name !== literals[i]) renames.push([E[i], `__mlm_tmp_${tag}_${i}`, literals[i]]);
-    const surplus = E.slice(literals.length);
-    // Pass 1.
-    for (const [id, tmp] of renames) L(id).name = tmp;
-    for (const id of [...surplus].reverse()) L(id).delete();
-    if (renames.length > 0 || surplus.length > 0) {
-        await flushCommit();
-        await waitFor(`the literals of '${enumeratorId}' to take temporary names`,
-            () => renames.every(([id, tmp]) => idl()[id]?.name === tmp) && surplus.every((id) => !idl()[id]));
-    }
-    // Pass 2.
-    for (const [id, , name] of renames) L(id).name = name;
-    for (let i = E.length; i < literals.length; i++) L(enumeratorId).addLiteral(literals[i]);
-    await flushCommit();
-    await waitFor(`the literals of '${enumeratorId}' to read back`, () => {
-        const now = literalIds(enumeratorId).map((l) => idl()[l]?.name);
-        return now.length === literals.length && literals.every((n, i) => now[i] === n);
+export function setLiterals(enumeratorId: Id, literals: readonly string[]): Promise<ExecResult> {
+    return runExclusive(async () => {
+        const rec = typeof enumeratorId === 'string' ? idl()[enumeratorId] : undefined;
+        if (rec?.className !== 'DEnumerator') return refuse(`'${String(enumeratorId)}' is not an enumeration (R-FEAT-2)`);
+        const problem = literalsProblem(String(rec.name ?? ''), literals);
+        if (problem) return refuse(problem);
+        const previous = literalNames(enumeratorId).map((n) => String(n ?? ''));
+        const created: Id[] = [];
+        try {
+            await inUndoGroup(() => replaceLiterals(enumeratorId, [...literals], created));
+        } catch (e) {
+            let restored = true;
+            try { await replaceLiterals(enumeratorId, previous); } catch { restored = false; }
+            const message = msgOf(e) + (restored ? '' : ` The previous literals ${JSON.stringify(previous)} could not be restored.`);
+            return { ok: false, stage: 'host', message, cleanup: { deleted: created.filter((x) => !idl()[x]).length } };
+        }
+        return { ok: true, created };
     });
 }
 
 // ---------------------------------------------------------------- delete with cascade (Task 19; FR-5.2, FR-5.3)
 
+/** The message of a delete the user cancelled in the confirmation (deleteWithCascade, stage 'plan'). */
+export const DELETE_CANCELLED = 'Delete cancelled.';
+
+/** How long one element may take to leave the store before its delete counts as failed, in ms. */
+const DELETE_WAIT_MS = 5000;
+
+/** True once the element is no longer in idlookup (after a flush), false after `ms`. */
+async function goneWithin(id: Id, ms = DELETE_WAIT_MS): Promise<boolean> {
+    await flushCommit();
+    try {
+        await waitFor(`the delete of ${id}`, () => !idl()[id], ms);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 /** Every DVertex of an element, over the whole lookup (the test of EditorV2.tsx:216; no graph id is given here). */
-const vertexIdsOf = (elementId: Id): Id[] => {
+export const vertexIdsOf = (elementId: Id): Id[] => {
     const look = idl();
     return Object.keys(look).filter((k) => look[k]?.className === 'DVertex' && look[k]?.model === elementId);
 };
 
+/** The canvas vertex of an element (its first DVertex), or null when it is not drawn. */
+export function vertexOf(elementId: Id): Id | null {
+    return vertexIdsOf(elementId)[0] ?? null;
+}
+
 /**
- * Deletes ids with everything planDelete adds (instances, fields, contained clabjects, a level's enumerations), in one
- * undo entry. `confirm` is called only when clabjects other than the requested ones go (C6), with their names by level,
- * then name. An element with a vertex goes through `syncDeleteVertex` (its edges first, then the element and every
- * vertex of it); one without, such as an enumerator, through `L(id).delete()` (design §5.3).
+ * FR-5.2, FR-5.3 (§5.3 with the amendment of 2026-11-30): planDelete gives the set and the summary; `confirm` is asked
+ * only when clabjects other than the requested ones go (instances, or the clabjects of a deleted level), with their
+ * names by level, then name (C6); a model changed while the dialog was open deletes nothing. Then, inside one undo
+ * group and in planDelete's `order`, one element at a time, each waited for until it has left the store:
+ * - an element with a vertex goes with `syncDeleteVertex(vertex)` (its edges, then the element), with `L(id).delete()`
+ *   as the fallback when it outlives that call (`syncDeleteVertex` returns silently when it cannot use the vertex);
+ * - one without (fields without a node, enumerators) with `L(id).delete()`; an enumerator goes with its literals
+ *   (Elias C19: its `.delete()` leaves the DEnumLiteral records);
+ * - every DVertex of a deleted element is deleted too (the element's `.delete()` leaves them; S5-M2 C22; one graph per
+ *   deep model is a known limit: the edges of a vertex in a second graph are not deleted).
+ * Before the group closes the store must have been quiet (`untilQuiet`), so the canvas's own writes after the delete
+ * join this undo entry. A refusal and a cancel return stage 'plan' and change nothing.
  */
 export function deleteWithCascade(modelId: Id, ids: readonly Id[], confirm: (s: DeletePlan['summary'], names: readonly string[]) => Promise<boolean>): Promise<ExecResult> {
     return runExclusive(async () => {
         const m = deepNow(modelId);
         const plan = planDelete(m, buildIndex(m), ids);
-        if (!plan.ok) return { ok: false, stage: 'plan', message: plan.message };
+        if (!plan.ok) return refuse(plan.message);
 
         const levelOf = (x: Id): number => {
             const c = m.elements.get(m.elements.get(x)?.container ?? '');
@@ -311,45 +361,39 @@ export function deleteWithCascade(modelId: Id, ids: readonly Id[], confirm: (s: 
         const nameOfEl = (x: Id): string => m.elements.get(x)?.name ?? x;
         const others = plan.cascade.filter((x) => m.elements.get(x)?.cls === 'Clabject')
             .sort((a, b) => levelOf(a) - levelOf(b) || (nameOfEl(a) < nameOfEl(b) ? -1 : nameOfEl(a) > nameOfEl(b) ? 1 : 0));
-        if (others.length > 0 && !(await confirm(plan.summary, others.map(nameOfEl)))) {
-            return { ok: false, stage: 'plan', message: 'Delete cancelled.' };
-        }
+        if (others.length > 0 && !(await confirm(plan.summary, others.map(nameOfEl)))) return refuse(DELETE_CANCELLED);
         // The dialog is modal, but Jjodel's own panels can still edit meanwhile.
         if (plan.order.some((x) => !idl()[x])) {
             return { ok: false, stage: 'preflight', message: 'The model changed while the dialog was open; nothing was deleted.' };
         }
 
-        const fail: { msg: string | null } = { msg: null };
-        try {
-            await inUndoGroup(async () => {
-                try {
-                    const vertices: Id[] = [];
-                    const literals: Id[] = [];
-                    for (const id of plan.order) {
-                        if (!idl()[id]) continue;
-                        // An enumerator goes with its literals (Elias C19): its .delete() leaves the DEnumLiteral records.
-                        if (idl()[id]?.className === 'DEnumerator') {
-                            const ls = literalIds(id);
-                            for (const l of ls) L(l)?.delete();
-                            literals.push(...ls);
-                        }
-                        const vs = vertexIdsOf(id);
-                        if (vs.length > 0) syncDeleteVertex(vs[0]);
-                        else L(id).delete();
-                        vertices.push(...vs);
+        return carryOut(async () => {
+            const vertices: Id[] = [];
+            for (const x of plan.order) {
+                if (!idl()[x]) continue;
+                const vs = vertexIdsOf(x);
+                vertices.push(...vs);
+                if (idl()[x]?.className === 'DEnumerator') {
+                    for (const l of literalIds(x)) {
+                        L(l)?.delete();
+                        if (!(await goneWithin(l))) throw new Error(`Jjodel did not delete the literal '${idl()[l]?.name ?? l}'.`);
                     }
-                    // The element's .delete() leaves its DVertex records (measured 2026-12-01, 04-implementation.md T19.3):
-                    // delete them too, so no vertex remains whose element was deleted (statement 63).
-                    for (const v of vertices) L(v)?.delete();
-                    await waitFor('the deleted elements, their literals and vertices to leave idlookup',
-                        () => plan.order.every((x) => !idl()[x]) && literals.every((l) => !idl()[l]) && vertices.every((v) => !idl()[v]));
-                } catch (e) { fail.msg = msgOf(e); }
-            });
-        } catch (e) {
-            if (fail.msg === null) fail.msg = msgOf(e);
-        }
-        // A failed delete keeps what it deleted, as one undo entry (design §5.3 step 4; no rollback).
-        if (fail.msg !== null) return { ok: false, stage: 'host', message: fail.msg };
-        return { ok: true, created: [] };
+                }
+                if (vs.length > 0) {
+                    syncDeleteVertex(vs[0]);
+                    if (await goneWithin(x)) continue;
+                    console.warn('[mlm] deleteWithCascade: the element outlived syncDeleteVertex; deleting it directly', { element: x, vertex: vs[0] });
+                }
+                L(x).delete();
+                if (!(await goneWithin(x))) throw new Error(`Jjodel did not delete '${nameOfEl(x)}'.`);
+            }
+            for (const v of vertices) {
+                if (!idl()[v]) continue;
+                L(v)?.delete();
+                if (!(await goneWithin(v))) throw new Error(`Jjodel did not delete the vertex ${v}.`);
+            }
+            // The canvas's own writes after the delete join this undo entry (S5-M0 review fix pass).
+            await untilQuiet();
+        });
     });
 }
