@@ -1,5 +1,5 @@
-import { describe, it, expect } from 'vitest';
-import { applyNodeMenu, hostTakesDelete, type EditorV2HostHooks } from '../hostHooks';
+import { describe, it, expect, vi } from 'vitest';
+import { applyNodeMenu, hostTakesDelete, hostTakesEdgeDelete, type EditorV2HostHooks } from '../hostHooks';
 import type { ContextMenuItem } from '../ContextMenu';
 
 const A: ContextMenuItem = { label: 'Add child' };
@@ -31,5 +31,54 @@ describe('hostTakesDelete', () => {
         hostTakesDelete(hooks, ['a', 'b']);
         hostTakesDelete(hooks, []);
         expect(asked).toEqual([['a', 'b']]);
+    });
+});
+
+// S5 Task 19a (requirements statement 41; design 02-design.md §9.4).
+describe('hostTakesDelete with edge ids (S5)', () => {
+    it('basic: the hook receives the node ids and the edge ids', () => {
+        const asked: Array<[readonly string[], readonly string[]]> = [];
+        const hooks: EditorV2HostHooks = { onDeleteRequest: (ids, edgeIds) => { asked.push([ids, edgeIds]); return true; } };
+        expect(hostTakesDelete(hooks, ['n1'], ['e1', 'e2'])).toBe(true);
+        expect(asked).toEqual([[['n1'], ['e1', 'e2']]]);
+    });
+    it('edge: edgeIds defaults to []', () => {
+        const asked: Array<readonly string[]> = [];
+        const hooks: EditorV2HostHooks = { onDeleteRequest: (_ids, edgeIds) => { asked.push(edgeIds); return true; } };
+        hostTakesDelete(hooks, ['n1']);
+        expect(asked).toEqual([[]]);
+    });
+    it('edge: no node id -> false and the hook is not asked, even with edge ids', () => {
+        const hook = vi.fn(() => true);
+        expect(hostTakesDelete({ onDeleteRequest: hook }, [], ['e1'])).toBe(false);
+        expect(hook).not.toHaveBeenCalled();
+    });
+    it('edge: it never asks onEdgeDeleteRequest', () => {
+        const edgeHook = vi.fn(() => true);
+        hostTakesDelete({ onDeleteRequest: () => false, onEdgeDeleteRequest: edgeHook }, ['n1'], ['e1']);
+        expect(edgeHook).not.toHaveBeenCalled();
+    });
+});
+
+describe('hostTakesEdgeDelete (S5)', () => {
+    it('basic: no hooks, or hooks without onEdgeDeleteRequest -> false', () => {
+        expect(hostTakesEdgeDelete(undefined, ['e1'])).toBe(false);
+        expect(hostTakesEdgeDelete({ hidePalette: true, onDeleteRequest: () => true }, ['e1'])).toBe(false);
+    });
+    it('basic: the hook decides and receives the edge ids', () => {
+        const asked: Array<readonly string[]> = [];
+        expect(hostTakesEdgeDelete({ onEdgeDeleteRequest: (ids) => { asked.push(ids); return true; } }, ['e1', 'e2'])).toBe(true);
+        expect(hostTakesEdgeDelete({ onEdgeDeleteRequest: () => false }, ['e1'])).toBe(false);
+        expect(asked).toEqual([['e1', 'e2']]);
+    });
+    it('edge: no edge id -> false and the hook is not asked', () => {
+        const hook = vi.fn(() => true);
+        expect(hostTakesEdgeDelete({ onEdgeDeleteRequest: hook }, [])).toBe(false);
+        expect(hook).not.toHaveBeenCalled();
+    });
+    it('edge: it never asks onDeleteRequest', () => {
+        const nodeHook = vi.fn(() => true);
+        expect(hostTakesEdgeDelete({ onDeleteRequest: nodeHook, onEdgeDeleteRequest: () => true }, ['e1'])).toBe(true);
+        expect(nodeHook).not.toHaveBeenCalled();
     });
 });

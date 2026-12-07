@@ -5,28 +5,53 @@
  * editing those two shared files (§6.1, accepted call 8). `open2` dispatches EDITOR_TYPE_CHANGE for it, as for any
  * model tab, so Jjodel's own panels follow it.
  */
-import React from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { connect } from 'react-redux';
 import { Constructors, DGraph, DPointerTargetable, LGraph, LModel } from '../../joiner';
 import type { DModel, DState, Pointer } from '../../joiner';
 import ContextMenu from '../contextMenu/ContextMenu';
+import { ConfirmDialog } from '../ConfirmDialog/ConfirmDialog';
 import { EditorV2 } from '../editor-v2/EditorV2';
 import { ActiveEditorProvider } from '../editor-v2/ActiveEditorContext';
-import type { EditorV2HostHooks } from '../editor-v2/hostHooks';
 import '../abstract/tabs/EditorSwitch.scss';
 import { MlmColumn } from './MlmColumn';
-
-/** §6.3: no palette of linguistic metaclasses (FR-11.1), and no Duplicate, copy or paste (Elias, 2026-11-25).
- *  The node menu, the delete takeover and the level layout come in slices S5 and S7. One constant, so the editor
- *  gets the same object on every render. */
-const MLM_TAB_HOOKS: EditorV2HostHooks = { hidePalette: true, disableDuplicate: true };
+import { mlmHostHooks, selectOnCanvas } from './mlmHostHooks';
 
 interface OwnProps { modelid: Pointer<DModel, 1, 1, LModel> }
 interface StateProps { model?: LModel; graph?: LGraph }
 type AllProps = OwnProps & StateProps;
 
-function MlmTabComponent({ model, graph }: AllProps): JSX.Element {
-    if (!model) return <>closed tab</>;
+/** A confirmation the hooks are waiting for (ConfirmDialog is a controlled component, so the tab mounts it). */
+interface Ask { title: string; message: string; resolve: (ok: boolean) => void }
+
+function MlmTabComponent({ modelid, model, graph }: AllProps): JSX.Element {
+    // Hooks before the early returns. One hooks object per model, so the editor gets the same object on every render.
+    const [ask, setAsk] = useState<Ask | null>(null);
+    const askRef = useRef<Ask | null>(null);
+    askRef.current = ask;
+    // Until S6 (Task 21) wires the column's forms, "Instantiate…" and "Add attribute…" select the clabject on the
+    // canvas (SELECT_NODE), so EditorV2 emits CANVAS_SELECTION_CHANGED, which the column follows (architecture §6.2).
+    const hostHooks = useMemo(() => mlmHostHooks(modelid, {
+        openInstantiate: (id) => selectOnCanvas(modelid, id),
+        openAddAttribute: (id) => selectOnCanvas(modelid, id),
+        confirm: (title, message) => new Promise<boolean>((resolve) => setAsk({ title, message, resolve })),
+    }), [modelid]);
+    // Closing the tab while the dialog is open cancels the delete, so the operation lock is released.
+    useEffect(() => () => { askRef.current?.resolve(false); }, []);
+
+    // Mounted in every branch, so a pending confirmation stays answerable while the graph is briefly missing (S5-M2 F3).
+    const dialog = (
+        <ConfirmDialog
+            isOpen={!!ask}
+            title={ask?.title ?? ''}
+            message={ask?.message ?? ''}
+            variant="danger"
+            onConfirm={() => { ask?.resolve(true); setAsk(null); }}
+            onCancel={() => { ask?.resolve(false); setAsk(null); }}
+        />
+    );
+
+    if (!model) return <>closed tab{dialog}</>;
     // Graph bootstrap, as ModelTab.tsx.
     if (!graph) {
         const graphid = Constructors.DGraph_makeID(model.id);
@@ -34,6 +59,7 @@ function MlmTabComponent({ model, graph }: AllProps): JSX.Element {
         return (
             <div style={{ width: '100%', height: '100%', display: 'flex' }}>
                 <span style={{ margin: 'auto' }}>Building the Graph...</span>
+                {dialog}
             </div>
         );
     }
@@ -47,11 +73,12 @@ function MlmTabComponent({ model, graph }: AllProps): JSX.Element {
                 <ActiveEditorProvider>
                     <div className="editor-switch-container">
                         <div className="editor-switch-stage">
-                            <EditorV2 modelid={model.id} hasViewpoint hostHooks={MLM_TAB_HOOKS} />
+                            <EditorV2 modelid={model.id} hasViewpoint hostHooks={hostHooks} />
                         </div>
                     </div>
                 </ActiveEditorProvider>
             </div>
+            {dialog}
         </div>
     );
 }

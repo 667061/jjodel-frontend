@@ -133,7 +133,7 @@ import { installScriptPreviewListener, useScriptPreview } from './preview/script
 import { PreviewBar } from './preview/PreviewBar';
 import { codePillVisible, useCodegenEnabled } from '../../codegen/setting';
 import { isConsumerMode } from '../environment/consumerMode';
-import { applyNodeMenu, hostTakesDelete, type EditorV2HostHooks } from './hostHooks';
+import { applyNodeMenu, hostTakesDelete, hostTakesEdgeDelete, type EditorV2HostHooks } from './hostHooks';
 // BottomDrawer import removed — bottom property drawer disabled (duplicates right Properties panel)
 // ElementPropertiesDrawer import removed — bottom drawer disabled (see BottomDrawer removal)
 
@@ -2727,10 +2727,15 @@ function EditorV2Inner({ modelid, onSwitchEditor, classicSlot, editorMode, hasVi
     // Delete selected nodes and edges
     const deleteSelected = useCallback(() => {
         const selectedNodes = getNodes().filter((n) => n.selected);
-        if (hostTakesDelete(hostHooks, selectedNodes.map((n) => n.id))) return;
         // A selected object-as-edge is an M1 object, not an edge: it leaves with its object.
         const objectAsEdges = getEdges().filter((e) => e.selected && e.id.startsWith('irobj_'));
         const selectedEdges = getEdges().filter((e) => e.selected && !e.id.startsWith('irobj_'));
+        // Host hooks first: a selection with a node goes to onDeleteRequest with the selected edges, a selection of
+        // edges only to onEdgeDeleteRequest (objects drawn as edges stay outside both). Taken over: nothing is deleted.
+        const selectedEdgeIds = selectedEdges.map((e) => e.id);
+        if (selectedNodes.length > 0
+            ? hostTakesDelete(hostHooks, selectedNodes.map((n) => n.id), selectedEdgeIds)
+            : hostTakesEdgeDelete(hostHooks, selectedEdgeIds)) return;
 
         for (const e of objectAsEdges) deleteObjectAsEdge(e.id);
         if (selectedNodes.length === 0 && selectedEdges.length === 0) return;
@@ -2809,6 +2814,7 @@ function EditorV2Inner({ modelid, onSwitchEditor, classicSlot, editorMode, hasVi
     // Delete specific edge by ID
     const deleteEdge = useCallback(
         (edgeId: string) => {
+            if (hostTakesEdgeDelete(hostHooks, [edgeId])) return;
             takeSnapshot();
             const edge = getEdges().find(e => e.id === edgeId);
             setEdges((eds) => applyDistribution(
@@ -2817,7 +2823,7 @@ function EditorV2Inner({ modelid, onSwitchEditor, classicSlot, editorMode, hasVi
             // Phase 3: sync to JjOM
             if (isJjomMode && edge) syncDeleteEdge(edgeId, edge.type === 'inheritance');
         },
-        [setEdges, getEdges, takeSnapshot, applyDistribution, isJjomMode]
+        [setEdges, getEdges, takeSnapshot, applyDistribution, isJjomMode, hostHooks]
     );
 
     // Duplicate a node
