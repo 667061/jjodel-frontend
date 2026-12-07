@@ -2727,12 +2727,15 @@ function EditorV2Inner({ modelid, onSwitchEditor, classicSlot, editorMode, hasVi
     // Delete selected nodes and edges
     const deleteSelected = useCallback(() => {
         const selectedNodes = getNodes().filter((n) => n.selected);
-        const hookEdgeIds = getEdges().filter((e) => e.selected && !e.id.startsWith('irobj_')).map((e) => e.id);
-        if (selectedNodes.length > 0 ? hostTakesDelete(hostHooks, selectedNodes.map((n) => n.id), hookEdgeIds)
-                                     : hostTakesEdgeDelete(hostHooks, hookEdgeIds)) return;
         // A selected object-as-edge is an M1 object, not an edge: it leaves with its object.
         const objectAsEdges = getEdges().filter((e) => e.selected && e.id.startsWith('irobj_'));
         const selectedEdges = getEdges().filter((e) => e.selected && !e.id.startsWith('irobj_'));
+        // Host hooks first: a selection with a node goes to onDeleteRequest with the selected edges, a selection of
+        // edges only to onEdgeDeleteRequest (objects drawn as edges stay outside both). Taken over: nothing is deleted.
+        const selectedEdgeIds = selectedEdges.map((e) => e.id);
+        if (selectedNodes.length > 0
+            ? hostTakesDelete(hostHooks, selectedNodes.map((n) => n.id), selectedEdgeIds)
+            : hostTakesEdgeDelete(hostHooks, selectedEdgeIds)) return;
 
         for (const e of objectAsEdges) deleteObjectAsEdge(e.id);
         if (selectedNodes.length === 0 && selectedEdges.length === 0) return;

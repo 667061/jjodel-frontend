@@ -1,8 +1,9 @@
 /**
- * hostHooks.ts -- the optional `hostHooks` prop of EditorV2, and two helper functions its use sites call.
+ * hostHooks.ts -- the optional `hostHooks` prop of EditorV2, and three helper functions its use sites call
+ * (applyNodeMenu, hostTakesDelete, hostTakesEdgeDelete).
  *
  * A host tab that renders the shared EditorV2 canvas can, through this one optional prop, replace a
- * node's context menu, take over node deletes, hide the palette, replace the automatic layout, and
+ * node's context menu, take over deletes of nodes and of edges, hide the palette, replace the automatic layout, and
  * turn off duplicating outside the node menu. Without the prop every code path in EditorV2 is the
  * existing one.
  *
@@ -14,12 +15,16 @@ import type { ContextMenuItem } from './ContextMenu';
 export interface EditorV2HostHooks {
   /** Extra or replacement items for a node's context menu; receives Jjodel's default items. */
   nodeMenuItems?: (nodeId: string, defaults: ContextMenuItem[]) => ContextMenuItem[];
-  /** Called before any delete whose selection has a node (menu, keys, toolbar, cut), with the selected node ids and the
-   *  selected edge ids (objects drawn as edges excluded; none from the node menu). Return true when the host has taken
-   *  over: EditorV2 then deletes nothing of that call. (Edge ids added 2026-11-26, Elias; architecture §6.3.) */
+  /** Called before any delete whose selection has a node, with the selected node ids and the selected edge ids (objects
+   *  drawn as edges excluded): the Delete/Backspace keys, the toolbar's delete, cut (Ctrl+X) and the multi-node menu's
+   *  "Delete N nodes" (all through deleteSelected), and the node menu's "Delete" (deleteNode, no edge ids). Return true
+   *  when the host has taken over: EditorV2 then deletes nothing of that call. (Edge ids added 2026-11-26, Elias;
+   *  architecture §6.3.) */
   onDeleteRequest?: (nodeIds: readonly string[], edgeIds: readonly string[]) => boolean;
-  /** Called before an edges-only delete (keys, toolbar, cut) and the edge menu's "Delete reference" / "Delete inheritance",
-   *  with the edge ids. Return true when the host has taken over: EditorV2 then deletes nothing. (Added 2026-11-26, Elias.) */
+  /** Called before a delete of edges only: a selection with edges and no node (keys, toolbar, cut; deleteSelected) and
+   *  the edge menu's "Delete reference" / "Delete inheritance" (deleteEdge), with the edge ids. Not called by the menu of
+   *  an object drawn as an edge, nor by a ghost-target chip's "Delete reference" (a reference row, not an edge). Return
+   *  true when the host has taken over: EditorV2 then deletes nothing. (Added 2026-11-26, Elias.) */
   onEdgeDeleteRequest?: (edgeIds: readonly string[]) => boolean;
   /** Hide the palette of metaclasses. */
   hidePalette?: boolean;

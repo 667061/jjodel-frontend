@@ -7,7 +7,7 @@
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { connect } from 'react-redux';
-import { Constructors, DGraph, DPointerTargetable, LGraph, LModel, SetRootFieldAction } from '../../joiner';
+import { Constructors, DGraph, DPointerTargetable, LGraph, LModel } from '../../joiner';
 import type { DModel, DState, Pointer } from '../../joiner';
 import ContextMenu from '../contextMenu/ContextMenu';
 import { ConfirmDialog } from '../ConfirmDialog/ConfirmDialog';
@@ -15,7 +15,7 @@ import { EditorV2 } from '../editor-v2/EditorV2';
 import { ActiveEditorProvider } from '../editor-v2/ActiveEditorContext';
 import '../abstract/tabs/EditorSwitch.scss';
 import { MlmColumn } from './MlmColumn';
-import { mlmHostHooks } from './mlmHostHooks';
+import { mlmHostHooks, selectOnCanvas } from './mlmHostHooks';
 
 interface OwnProps { modelid: Pointer<DModel, 1, 1, LModel> }
 interface StateProps { model?: LModel; graph?: LGraph }
@@ -24,28 +24,34 @@ type AllProps = OwnProps & StateProps;
 /** A confirmation the hooks are waiting for (ConfirmDialog is a controlled component, so the tab mounts it). */
 interface Ask { title: string; message: string; resolve: (ok: boolean) => void }
 
-/**
- * Selects a clabject in Jjodel's store selection (`_lastSelected`), the form EditorV2.tsx:3487 uses; a
- * `_lastSelected`-only delta is no undo entry. Until S6 (Task 21) wires the column's forms (design §5.5; C17).
- */
-function selectClabject(clabjectId: string): void {
-    SetRootFieldAction.new('_lastSelected' as any, { node: '', view: '', modelElement: clabjectId });
-}
-
 function MlmTabComponent({ modelid, model, graph }: AllProps): JSX.Element {
     // Hooks before the early returns. One hooks object per model, so the editor gets the same object on every render.
     const [ask, setAsk] = useState<Ask | null>(null);
     const askRef = useRef<Ask | null>(null);
     askRef.current = ask;
+    // Until S6 (Task 21) wires the column's forms, "Instantiate…" and "Add attribute…" select the clabject on the
+    // canvas (SELECT_NODE), so EditorV2 emits CANVAS_SELECTION_CHANGED, which the column follows (architecture §6.2).
     const hostHooks = useMemo(() => mlmHostHooks(modelid, {
-        openInstantiate: (id) => selectClabject(id),
-        openAddAttribute: (id) => selectClabject(id),
+        openInstantiate: (id) => selectOnCanvas(modelid, id),
+        openAddAttribute: (id) => selectOnCanvas(modelid, id),
         confirm: (title, message) => new Promise<boolean>((resolve) => setAsk({ title, message, resolve })),
     }), [modelid]);
     // Closing the tab while the dialog is open cancels the delete, so the operation lock is released.
     useEffect(() => () => { askRef.current?.resolve(false); }, []);
 
-    if (!model) return <>closed tab</>;
+    // Mounted in every branch, so a pending confirmation stays answerable while the graph is briefly missing (S5-M2 F3).
+    const dialog = (
+        <ConfirmDialog
+            isOpen={!!ask}
+            title={ask?.title ?? ''}
+            message={ask?.message ?? ''}
+            variant="danger"
+            onConfirm={() => { ask?.resolve(true); setAsk(null); }}
+            onCancel={() => { ask?.resolve(false); setAsk(null); }}
+        />
+    );
+
+    if (!model) return <>closed tab{dialog}</>;
     // Graph bootstrap, as ModelTab.tsx.
     if (!graph) {
         const graphid = Constructors.DGraph_makeID(model.id);
@@ -53,6 +59,7 @@ function MlmTabComponent({ modelid, model, graph }: AllProps): JSX.Element {
         return (
             <div style={{ width: '100%', height: '100%', display: 'flex' }}>
                 <span style={{ margin: 'auto' }}>Building the Graph...</span>
+                {dialog}
             </div>
         );
     }
@@ -71,14 +78,7 @@ function MlmTabComponent({ modelid, model, graph }: AllProps): JSX.Element {
                     </div>
                 </ActiveEditorProvider>
             </div>
-            <ConfirmDialog
-                isOpen={!!ask}
-                title={ask?.title ?? ''}
-                message={ask?.message ?? ''}
-                variant="danger"
-                onConfirm={() => { ask?.resolve(true); setAsk(null); }}
-                onCancel={() => { ask?.resolve(false); setAsk(null); }}
-            />
+            {dialog}
         </div>
     );
 }

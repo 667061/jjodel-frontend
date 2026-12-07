@@ -30,7 +30,7 @@ vi.mock('../../editor-v2/sync/canvasToJjom', () => stubs.make());
 vi.mock('../../editor-v2/ContextMenu', () => stubs.make());
 vi.mock('../shell/settle', () => stubs.make());
 
-import { ADD_ATTRIBUTE_ITEM, DELETE_ITEM, EDGE_NOTE, INSTANTIATE_ITEM, deleteDialog, mlmNodeMenu, stayingEdgeIds } from '../mlmHostHooks';
+import { ADD_ATTRIBUTE_ITEM, DELETE_ITEM, EDGE_NOTE, ENUM_DELETE_NOTE, INSTANTIATE_ITEM, deleteDialog, mlmNodeMenu, stayingEdgeIds } from '../mlmHostHooks';
 
 const DEFAULTS: ContextMenuItem[] = [{ label: 'Add child' }, { label: 'Duplicate' }, { label: 'Delete', danger: true }];
 const acts = (busy = false) => ({ instantiate: vi.fn(), addAttribute: vi.fn(), del: vi.fn(), busy });
@@ -44,6 +44,7 @@ describe('labels (design §9.6; statements 45, 46, 56, 57)', () => {
     });
     it('basic: the edge note is the exact text of statements 56 and 57', () =>
         expect(EDGE_NOTE).toBe("Types, supertypes and level membership can't be removed by deleting an edge."));
+    it('basic: the enumeration note of S5-M0 C2', () => expect(ENUM_DELETE_NOTE).toBe('An enumeration is deleted with its level.'));
 });
 
 describe('mlmNodeMenu (design §9.6; statements 45-48)', () => {
@@ -82,16 +83,20 @@ describe('mlmNodeMenu (design §9.6; statements 45-48)', () => {
     });
 });
 
-describe('deleteDialog (design §9.6; statements 51, 60a)', () => {
-    it('basic: statement 51: two other clabjects, named in the given order, and the count', () =>
-        expect(deleteDialog(['RocketA1XL', 'Frame134123'])).toEqual({
+describe('deleteDialog (design §9.6; statements 51, 60a; S5-M0 C4 wording, Elias 2026-12-07)', () => {
+    it('basic: statement 51: names the clabject asked for, then the two instances in the given order, and their count', () =>
+        expect(deleteDialog(['RacingFrame'], ['RocketA1XL', 'Frame134123'])).toEqual({
             title: 'Delete with instances',
-            message: 'This also deletes 2 other clabjects: RocketA1XL, Frame134123. One Undo restores everything.',
+            message: "Deleting 'RacingFrame' also deletes 2 instances: RocketA1XL, Frame134123.",
         }));
-    it('edge: one other clabject: singular', () =>
-        expect(deleteDialog(['RocketA1XL'])).toEqual({ title: 'Delete with instances', message: 'This also deletes 1 other clabject: RocketA1XL. One Undo restores everything.' }));
+    it('edge: one instance: singular', () =>
+        expect(deleteDialog(['RocketA1XL'], ['Frame134123'])).toEqual({ title: 'Delete with instances', message: "Deleting 'RocketA1XL' also deletes 1 instance: Frame134123." }));
+    it('edge: a level in the delete says clabjects (singular and plural); several requested names are all quoted', () => {
+        expect(deleteDialog(['O3'], ['Frame134123', 'Bike134123'], true).message).toBe("Deleting 'O3' also deletes 2 clabjects: Frame134123, Bike134123.");
+        expect(deleteDialog(['O3', 'X'], ['Frame134123'], true).message).toBe("Deleting 'O3', 'X' also deletes 1 clabject: Frame134123.");
+    });
     it('edge: three names keep their order', () =>
-        expect(deleteDialog(['b', 'a', 'c']).message).toBe('This also deletes 3 other clabjects: b, a, c. One Undo restores everything.'));
+        expect(deleteDialog(['R'], ['b', 'a', 'c']).message).toBe("Deleting 'R' also deletes 3 instances: b, a, c."));
 });
 
 describe('stayingEdgeIds (design §9.6; statements 55, 56)', () => {
