@@ -31,11 +31,15 @@
  * Nodes are not placed until S7 and nothing fits the view, so the UI helpers click only points that hit their target
  * (document.elementFromPoint) and pan the canvas with drags on the empty pane when needed (05-test-recheck.md).
  *
- * Expected on the branch head once Tasks 17, 18, 19a and 19 are in: only PASS lines, five `CONTROL ok ...` lines and
- * `SUMMARY pass=91 fail=0 controls_ok=5 controls_broken=0`, exit 0 (Task 17: 33 checks, 2 controls; Task 18: 34
- * checks, 1 control, including the non-append setLiterals check of Elias's choice C21; Task 19: 24 checks, 2 controls). On a tree without a task's module, that task's checks fail: exit 1.
+ * Combined branch `mlm-instantiate` (runs S5-M0 and S5-M2, 2026-12-07): the checks whose expected behaviour Elias's
+ * choices changed are adapted (S18a, S35a: setLiterals is async and returns its refusal; S35: a third non-append
+ * step; S47: canvas selection through SELECT_NODE; S51, S60a: S5-M0's dialog text), and S5-M0's unique checks are
+ * added (BUG-1 back to back; ENUM: no menu on an enumeration node, its delete refused with the note), plus the
+ * setLiterals rollback check and task158 (planning measurement #158 on the full BC1, a fourth MLM project).
+ * Expected on the branch head: only PASS lines, five `CONTROL ok ...` lines and
+ * `SUMMARY pass=97 fail=0 controls_ok=5 controls_broken=0`, exit 0. S5_ONLY=17,18,19,158 runs only those parts.
  *
- *   PROBE_URL=http://localhost:3075 MLM_BROWSER=msedge \
+ *   PROBE_URL=http://localhost:3079 MLM_BROWSER=msedge \
  *     node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/smoke/mlm/s5Instantiate.ts
  */
 import type { Page } from '@playwright/test';
@@ -808,6 +812,40 @@ async function task18(page: Page): Promise<void> {
         return [true, ''];
     });
 
+    // S5-M0 BUG-1 (carried into the combined branch): the moment an operation returns, the reader shows what it created
+    // with its names and potency, so the next operation, started at once, plans on them (the instance's field is named
+    // like its type's, with its potency).
+    await step('BUG-1 back to back: the moment createTopClabject, executeAddAttribute and executeInstantiate return, the reader shows every created element with its name and potency; the instance\'s field is named like its type\'s', async () => {
+        await click(page);
+        const r = await page.evaluate(async (a: any) => {
+            const w = window as any;
+            const ex = await import(a.ex);
+            const ed = await import(a.ed);
+            const rd = await import(a.rd);
+            const seen: any[] = [];
+            const look = (label: string, res: any) => {
+                const dm = rd.readDeepModel(w.store.getState(), a.deep);
+                seen.push({ label, ok: res?.ok, els: (res?.created ?? []).map((id: string) => { const e = dm.elements.get(id); return e ? { name: e.name, pot: e.pot } : null; }) });
+            };
+            const top = await ed.createTopClabject(a.deep, { levelId: a.o0, name: 'Quick', pot: { start: 1, end: 1, depth: 1 } });
+            look('top', top);
+            const q = top?.ok ? top.created[0] : null;
+            const att = await ex.executeAddAttribute(a.deep, { ownerId: q, name: 'q', dataType: a.es, pot: { start: 1, end: 1, depth: 1 } });
+            look('attr', att);
+            const ins = await ex.executeInstantiate(a.deep, { typeId: q, targetModelId: a.o1, name: 'QuickI' });
+            look('inst', ins);
+            return seen;
+        }, { ex: EX, ed: ED, rd: RD, deep: need('deep'), o0: need('O0'), o1: need('O1'), es: need('EString') });
+        await settled(page);
+        const p = (x: any, s: number, e: number, d: number) => x?.pot?.start === s && x?.pot?.end === e && x?.pot?.depth === d;
+        const [top, att, ins] = r;
+        const ok = r.length === 3 && r.every((x: any) => x.ok === true)
+            && top.els[0]?.name === 'Quick' && p(top.els[0], 1, 1, 1)
+            && att.els[0]?.name === 'q' && p(att.els[0], 1, 1, 1)
+            && ins.els.length === 2 && ins.els[0]?.name === 'QuickI' && p(ins.els[0], 1, 1, 0) && ins.els[1]?.name === 'q' && p(ins.els[1], 1, 1, 0);
+        return [ok, JSON.stringify(r)];
+    });
+
     // Statement 32 (FR-4.5).
     await step('S32 FR-4.5 addEnumeration(O0, FrameMaterial, [steel, aluminum, carbon]): a DEnumerator in the mlmTypes package with those literals in that order; O0\'s ownedEnumerations lists it; created = [enumerator, ...literals]', async () => {
         await click(page);
@@ -1063,7 +1101,9 @@ async function task18(page: Page): Promise<void> {
     }
 
     // Statement 18a (C5).
-    await step('S18a while an executeInstantiate runs, setPotency, setValue, setFlag, rename, setDataType and setLiterals change nothing and each shows U.alert(\'w\', "Another MLM operation is running.")', async () => {
+    // Combined branch: setLiterals is an async operation under the lock (Elias, S5-M0 C8), so it answers BUSY like the
+    // other async operations (no alert of its own); the five synchronous edits still show the alert.
+    await step('S18a while an executeInstantiate runs, setPotency, setValue, setFlag, rename and setDataType change nothing and each shows U.alert(\'w\', "Another MLM operation is running."); setLiterals returns exactly the BUSY refusal and changes nothing', async () => {
         const watch = [need('RacingBike'), need('RocketA1XL.weight'), need('Bicycle'), need('tmp31')];
         const pick = (els: Els) => watch.map((x) => els[x]);
         const before = pick(await read(page));
@@ -1081,9 +1121,9 @@ async function task18(page: Page): Promise<void> {
                 ed.setFlag(a.bicycle, 'isAbstract', true);
                 ed.rename(a.bicycle, 'BusyName');
                 ed.setDataType(a.tmp, a.edouble);
-                ed.setLiterals(a.fm, ['busy']);
+                const rl = await ed.setLiterals(a.fm, ['busy']);
                 const r1 = await p1;
-                return { during, r1 };
+                return { during, r1, rl };
             } catch (e) { return { error: String((e as Error)?.message ?? e).split('\n')[0] }; }
         }, { ex: EX, ed: ED, deep: need('deep'), rocket: need('RocketA1XL'), o3: need('O3'), rb: need('RacingBike'), w: need('RocketA1XL.weight'),
             bicycle: need('Bicycle'), tmp: need('tmp31'), edouble: need('EDouble'), fm: need('FrameMaterial') });
@@ -1093,7 +1133,7 @@ async function task18(page: Page): Promise<void> {
         const nA = warned(await alerts(page), BUSY.message);
         const o = out as any;
         const unchanged = before.every((x, i) => sameStored(x, after[i])) && eq(fmA, fmB);
-        return [!o.error && o.during === true && o.r1?.ok === true && unchanged && nA - nB === 6, JSON.stringify({ out, unchanged, busyAlerts: `${nB} -> ${nA}` })];
+        return [!o.error && o.during === true && o.r1?.ok === true && eq(o.rl, BUSY) && unchanged && nA - nB === 5, JSON.stringify({ out, unchanged, busyAlerts: `${nB} -> ${nA}` })];
     });
 
     // Statement 35a (C9).
@@ -1102,45 +1142,83 @@ async function task18(page: Page): Promise<void> {
         ['a duplicate literal', ['steel', 'carbon', 'steel'], "Enumeration 'FrameMaterial' has the literal 'steel' twice (R-FEAT-2)"],
         ['no literal (edge)', [], "Enumeration 'FrameMaterial' needs at least one literal (R-FEAT-2)"],
     ] as [string, string[], string][]) {
-        await step(`S35a FR-4.5 setLiterals(FrameMaterial) with ${label} changes nothing and shows U.alert('w', the literalsProblem message)`, async () => {
+        // Combined branch (Elias, S5-M0 C8): setLiterals is validated as addEnumeration is: the refusal is its result
+        // { ok: false, stage: 'plan', message }, which the caller shows; no history entry.
+        await step(`S35a FR-4.5 setLiterals(FrameMaterial) with ${label} changes nothing and returns { ok: false, stage: plan } with the literalsProblem message`, async () => {
             const fm = need('FrameMaterial');
             await click(page);
             const b = await settled(page);
             const eb = await enumInfo(page, fm);
-            const nB = warned(await alerts(page), msg);
             const r = await call(page, ED, 'setLiterals', [fm, lits]);
             const a = await settled(page);
             const ea = await enumInfo(page, fm);
-            const nA = warned(await alerts(page), msg);
-            return [!r.threw && eq(ea, eb) && sameCounts(a, b) && nA - nB === 1, JSON.stringify({ r, literals: ea.literals, alerts: `${nB} -> ${nA}` })];
+            return [!r.threw && eq(r.ret, { ok: false, stage: 'plan', message: msg }) && eq(ea, eb) && sameCounts(a, b) && a.hist === b.hist, JSON.stringify({ r, literals: ea.literals })];
         });
     }
 
     // Statement 35, non-append (QA finding; Elias C21): drop the first literal, then swap the remaining two.
-    await step('S35 FR-4.5 non-append setLiterals: [steel, aluminum, carbon] -> [aluminum, carbon] -> [carbon, aluminum], each read back from the store in that order, with no other literal record left under FrameMaterial', async () => {
+    // Combined branch: setLiterals resolves with its ExecResult (ok required), and a third step renames into a name the
+    // other literal still holds while it is itself renamed (S5-M2 QA F1's three cases).
+    const storedLiterals = (fm: string) => page.evaluate((x: string) => {
+        const idl = (window as any).store.getState().idlookup;
+        const ids = (idl[x]?.literals ?? []) as string[];
+        const listed = ids.map((l) => idl[l]?.name);
+        const records = Object.values(idl).filter((d: any) => d?.className === 'DEnumLiteral' && d.father === x).map((d: any) => d.name).sort();
+        return { listed, ids, records };
+    }, fm);
+    await step('S35 FR-4.5 non-append setLiterals: [steel, aluminum, carbon] -> [aluminum, carbon] -> [carbon, aluminum] -> [aluminum, titanium], each ok and read back from the store in that order, with no other literal record left under FrameMaterial', async () => {
         const fm = need('FrameMaterial');
-        const stored = () => page.evaluate((x: string) => {
-            const idl = (window as any).store.getState().idlookup;
-            const listed = ((idl[x]?.literals ?? []) as string[]).map((l) => idl[l]?.name);
-            const records = Object.values(idl).filter((d: any) => d?.className === 'DEnumLiteral' && d.father === x).map((d: any) => d.name).sort();
-            return { listed, records };
-        }, fm);
-        const start = await stored();
+        const start = await storedLiterals(fm);
         if (!eq(start.listed, ['steel', 'aluminum', 'carbon'])) return [false, JSON.stringify({ why: 'unexpected start', start })];
         const out: unknown[] = [];
-        for (const want of [['aluminum', 'carbon'], ['carbon', 'aluminum']]) {
+        for (const want of [['aluminum', 'carbon'], ['carbon', 'aluminum'], ['aluminum', 'titanium']]) {
             await click(page);
             const r = await call(page, ED, 'setLiterals', [fm, want]);
-            await waitUntil(page, (a: any) => {
-                const idl = (window as any).store.getState().idlookup;
-                return JSON.stringify((idl[a.fm]?.literals ?? []).map((l: string) => idl[l]?.name)) === JSON.stringify(a.want);
-            }, { fm, want }, 10000);
             await settled(page);
-            const s = await stored();
-            out.push({ want, r, ...s });
-            if (r.threw || !eq(s.listed, want) || !eq(s.records, [...want].sort())) return [false, JSON.stringify(out)];
+            const s = await storedLiterals(fm);
+            out.push({ want, r, listed: s.listed, records: s.records });
+            if (r.threw || r.ret?.ok !== true || !eq(s.listed, want) || !eq(s.records, [...want].sort())) return [false, JSON.stringify(out)];
         }
         return [true, JSON.stringify(out)];
+    });
+
+    // setLiterals rollback (Elias, 2026-12-07): a host failure part-way restores the previous names and order. The
+    // failure is injected by making Jjodel's LEnumerator.addLiteral refuse one name (it returns undefined, as its own
+    // name gate does); the request renames all three kept literals into names the others still hold, then adds it.
+    await step('setLiterals rollback: [steel, aluminum, carbon] -> [carbon, steel, aluminum, FAILS] with the last add refused by the host: stage host; the literals are again exactly [steel, aluminum, carbon] with the same ids; no literal record left over', async () => {
+        const fm = need('FrameMaterial');
+        await click(page);
+        const r0 = await call(page, ED, 'setLiterals', [fm, ['steel', 'aluminum', 'carbon']]);
+        await settled(page);
+        const before = await storedLiterals(fm);
+        if (r0.ret?.ok !== true || !eq(before.listed, ['steel', 'aluminum', 'carbon'])) throw new Error(`setup missing: FrameMaterial is not [steel, aluminum, carbon]: ${JSON.stringify({ r0, before })}`);
+        const patched = await page.evaluate(async () => {
+            const j: any = await import('/src/joiner/index.ts');
+            const proto = j.LEnumerator?.prototype;
+            if (!proto || typeof proto.get_addLiteral !== 'function') return false;
+            const orig = proto.get_addLiteral;
+            (window as any).__s5addLiteral = orig;
+            proto.get_addLiteral = function (c: any) {
+                const f = orig.call(this, c);
+                return (name?: string, value?: unknown) => (name === 'FAILS' ? undefined : f(name, value));
+            };
+            return true;
+        });
+        if (!patched) throw new Error('setup missing: LEnumerator.prototype.get_addLiteral not found to inject the failure');
+        let r: { ret: any; threw: string | null };
+        try {
+            await click(page);
+            r = await call(page, ED, 'setLiterals', [fm, ['carbon', 'steel', 'aluminum', 'FAILS']]);
+        } finally {
+            await page.evaluate(async () => {
+                const j: any = await import('/src/joiner/index.ts');
+                if ((window as any).__s5addLiteral) j.LEnumerator.prototype.get_addLiteral = (window as any).__s5addLiteral;
+            });
+        }
+        await settled(page);
+        const after = await storedLiterals(fm);
+        return [!r.threw && r.ret?.ok === false && r.ret?.stage === 'host' && eq(after.listed, before.listed) && eq(after.ids, before.ids) && eq(after.records, [...before.listed].sort()),
+            JSON.stringify({ r, before: before.listed, after: after.listed, sameIds: eq(after.ids, before.ids), records: after.records })];
     });
 
     // Statement 35 (FR-4.5), last: it reloads the page.
@@ -1390,10 +1468,6 @@ async function edgeBetween(page: Page, a: string, b: string): Promise<string | n
     }, [a, b]);
 }
 
-/** Jjodel's store selection (`_lastSelected.modelElement`, coordinator answer 3 / C17; shape { node, view,
- *  modelElement } measured 2026-12-02 on :3075). A right-click on a node alone does not change it (measured). */
-const lastSelected = (page: Page): Promise<string | null> => page.evaluate(() => (window as any).store.getState()._lastSelected?.modelElement ?? null);
-
 /** Setup hygiene: a ConfirmDialog left open by an earlier failed check would cover the canvas. Cancels it and says so. */
 async function clearDialog(page: Page): Promise<boolean> {
     if (!(await page.locator('.confirm-dialog').count())) return false;
@@ -1510,27 +1584,46 @@ async function task19(page: Page): Promise<void> {
         return [eq(menu, [DELETE_ITEM]), JSON.stringify(menu)];
     });
 
-    // Statement 47. "Selected" is Jjodel's store selection (_lastSelected.modelElement; C17), not the node's CSS class.
-    await step('S47 "Instantiate…" and "Add attribute…" make RacingBike the store selection (_lastSelected, from Lonely before) and create nothing (until S6)', async () => {
+    // Statement 47, combined branch (planning, from Elias's rule "choose by which UI must respond"; replaces C17): the
+    // menu items select the clabject ON THE CANVAS through SELECT_NODE, so EditorV2 publishes CANVAS_SELECTION_CHANGED,
+    // which the S6 column follows (architecture §6.2). "Selected" is the canvas selection: the node's `selected` class
+    // and the last CANVAS_SELECTION_CHANGED's elementIds.
+    await step('S47 "Instantiate…" and "Add attribute…" select RacingBike on the canvas (only its node selected; CANVAS_SELECTION_CHANGED names exactly RacingBike; from Lonely before) and create nothing (until S6)', async () => {
+        await page.evaluate(async () => {
+            const w = window as any;
+            if (w.__s5sel) return;
+            const reg: any = await import('/src/events/registry.ts');
+            w.__s5sel = [];
+            window.addEventListener(reg.JjodelEvents.CANVAS_SELECTION_CHANGED, (e: any) => w.__s5sel.push([...(e.detail?.elementIds ?? [])]));
+        });
+        const canvasSel = () => page.evaluate(async (a: string[]) => {
+            const idl = (window as any).store.getState().idlookup as Record<string, any>;
+            const nodes = [...document.querySelectorAll(`${a[0]} .react-flow__node.selected`)].map((e) => idl[e.getAttribute('data-id') ?? '']?.model ?? e.getAttribute('data-id'));
+            const ev = (window as any).__s5sel as string[][];
+            return { nodes, event: ev.length ? ev[ev.length - 1] : null };
+        }, [TAB]);
         const out: unknown[] = [];
-        const s47 = (x: string | null) => x === need('RacingBike');
+        const s47 = (x: { nodes: string[]; event: string[] | null }) => eq(x.nodes, [need('RacingBike')]) && eq(x.event, [need('RacingBike')]);
         for (const label of ['Instantiate…', 'Add attribute…']) {
             await closeMenus(page);
             await click(page);
             // Another clabject is selected first, so only the menu action can make RacingBike the selection.
             await pickNode(page, need('Lonely'));
-            const pre = await lastSelected(page);
-            if (pre !== need('Lonely')) throw new Error(`setup missing: Lonely is not the store selection before the menu (${pre})`);
-            if (label === 'Instantiate…') control('negative control (P12): the statement-47 predicate accepts the store selection before the menu action (Lonely)', s47(pre));
+            await page.waitForTimeout(300);
+            const pre = await canvasSel();
+            if (!eq(pre.nodes, [need('Lonely')])) throw new Error(`setup missing: Lonely is not the canvas selection before the menu (${JSON.stringify(pre)})`);
+            if (label === 'Instantiate…') control('negative control (P12): the statement-47 predicate accepts the canvas selection before the menu action (Lonely)', s47(pre));
             const b = await stateOf(page, []);
             await nodeMenu(page, need('RacingBike'));
             await menuChoose(page, label);
             await page.waitForTimeout(800);
-            const sel = await lastSelected(page);
+            const sel = await canvasSel();
             const a = await stateOf(page, []);
             out.push({ label, pre, sel, objs: `${b.snap.objs} -> ${a.snap.objs}`, sigSame: a.sig === b.sig });
             if (!s47(sel) || !sameCounts(a.snap, b.snap) || a.sig !== b.sig) return [false, JSON.stringify(out)];
         }
+        // SELECT_NODE centres the view on the node; later checks click by position, so Auto layout runs again.
+        await relayout(page);
         return [true, JSON.stringify(out)];
     });
 
@@ -1669,7 +1762,8 @@ async function task19(page: Page): Promise<void> {
     let edgesBefore = -1;
     /** Set by S52 only when the delete happened; S53 checks the Undo of that delete and nothing else. */
     let rfDeleted = false;
-    await step('S51 FR-5.3 "Delete (with instances)…" on RacingFrame shows the ConfirmDialog with "Confirm" and "Cancel", naming RocketA1XL and Frame134123 and stating 2 other clabjects', async () => {
+    // Combined branch: the dialog text is S5-M0's (Elias, 2026-12-07): it names the clabject asked for and the instances.
+    await step('S51 FR-5.3 "Delete (with instances)…" on RacingFrame shows the ConfirmDialog with "Confirm" and "Cancel", naming RacingFrame, RocketA1XL and Frame134123 and stating 2 instances', async () => {
         await relayout(page);
         rfIds = closure(await read(page), [need('RacingFrame'), need('RocketA1XL'), need('Frame134123')]);
         await click(page);
@@ -1680,10 +1774,10 @@ async function task19(page: Page): Promise<void> {
         const up = await dialogUp(page);
         const d = await dialogText(page);
         const fr53 = (x: { message: string; buttons: string[] } | null) => !!x && x.buttons.includes('Confirm') && x.buttons.includes('Cancel')
-            && x.message.includes('RocketA1XL') && x.message.includes('Frame134123') && /\b2 other clabjects\b/.test(x.message);
+            && x.message.includes("'RacingFrame'") && x.message.includes('RocketA1XL') && x.message.includes('Frame134123') && /\b2 instances\b/.test(x.message);
         // Negative control (P12): the predicate must reject a dialog that names only RocketA1XL.
-        control('negative control (P12): the statement-51 predicate accepts a dialog naming only RocketA1XL (1 other clabject)',
-            fr53({ message: 'This also deletes 1 other clabject: RocketA1XL. One Undo restores everything.', buttons: ['Cancel', 'Confirm'] }));
+        control('negative control (P12): the statement-51 predicate accepts a dialog naming only RocketA1XL (1 instance)',
+            fr53({ message: "Deleting 'RacingFrame' also deletes 1 instance: RocketA1XL.", buttons: ['Cancel', 'Confirm'] }));
         return [up && fr53(d), JSON.stringify(d)];
     });
     await step('S54 FR-5.3 "Cancel": the model is unchanged and no undo entry is added', async () => {
@@ -1840,6 +1934,47 @@ async function task19(page: Page): Promise<void> {
             JSON.stringify({ dialog, warning: msg, before: b.snap, after: a.snap })];
     });
 
+    // Combined branch: an enumeration node has no menu (menu policy, Elias 2026-12-07), and deleting it on its own is
+    // refused with S5-M0's note (C2: an enumeration goes with its level).
+    await step('ENUM an enumeration node (FrameMaterial) shows no menu items; Delete on it deletes nothing (enumerator and literals stay) and shows U.alert(\'i\', "An enumeration is deleted with its level.")', async () => {
+        await clearDialog(page);
+        await relayout(page);
+        const fm = need('FrameMaterial');
+        const vid = await page.evaluate((a: string[]) => {
+            const idl = (window as any).store.getState().idlookup as Record<string, any>;
+            const ids = [...document.querySelectorAll(`${a[0]} .react-flow__node`)].map((e) => e.getAttribute('data-id') ?? '');
+            return ids.find((x) => /Vertex$/.test(String(idl[x]?.className)) && idl[x].model === a[1]) ?? null;
+        }, [TAB, fm]);
+        if (!vid) throw new Error('setup missing: no canvas node for FrameMaterial');
+        const sel = `${TAB} .react-flow__node[data-id="${vid}"]`;
+        await closeMenus(page);
+        const box = await page.locator(sel).first().boundingBox();
+        if (!box) throw new Error('setup missing: no box for the FrameMaterial node');
+        let p = { x: box.x + 12, y: box.y + 8 };
+        if (!(await hits(page, sel, p.x, p.y))) {
+            await panTo(page, p.x, p.y);
+            const b2 = await page.locator(sel).first().boundingBox();
+            if (!b2) throw new Error('setup missing: no box for the FrameMaterial node after panning');
+            p = { x: b2.x + 12, y: b2.y + 8 };
+        }
+        await page.mouse.click(p.x, p.y, { button: 'right' });
+        await page.waitForTimeout(800);
+        const menu = await page.evaluate(() => [...document.querySelectorAll('.context-menu .context-menu__item')].map((x) => (x.textContent || '').trim()).filter(Boolean));
+        await closeMenus(page);
+        const before = await enumInfo(page, fm);
+        const b = await stateOf(page, []);
+        const n0 = (await alerts(page)).filter((x) => x.priority === 'info' && x.message === 'An enumeration is deleted with its level.').length;
+        await page.mouse.click(p.x, p.y);
+        await page.waitForTimeout(400);
+        await page.keyboard.press('Delete');
+        await page.waitForTimeout(1500);
+        const after = await enumInfo(page, fm);
+        const a = await stateOf(page, []);
+        const n1 = (await alerts(page)).filter((x) => x.priority === 'info' && x.message === 'An enumeration is deleted with its level.').length;
+        return [menu.length === 0 && n1 - n0 === 1 && after.exists && eq(after, before) && sameCounts(a.snap, b.snap) && a.sig === b.sig,
+            JSON.stringify({ menu, note: `${n0} -> ${n1}`, before: before.literals, after: after.literals })];
+    });
+
     // Statement 60 and E1: a bottom level owning an enumerator; 60a's second half (no clabjects, no dialog).
     // O4 is placed above the pane by Auto layout in some runs (no placement until S7): pickNode pans until its point
     // hits the node, and fails as "setup missing" if it cannot.
@@ -1883,7 +2018,7 @@ async function task19(page: Page): Promise<void> {
     // Statement 60a: a level with clabjects asks first. O3 is deletable only while no level is typed by it (statement
     // 58), and S60's Undo brings O4 back, so O4 (or any other level typed by O3) is removed at the shell first: setup,
     // so that this check does not depend on S60's outcome (coordinator answer 11).
-    await step('S60a FR-5.3 "Delete (with instances)…" on O3 (Frame134123, Bike134123) shows the ConfirmDialog naming both and stating 2 other clabjects; Cancel changes nothing', async () => {
+    await step('S60a FR-5.3 "Delete (with instances)…" on O3 (Frame134123, Bike134123) shows the ConfirmDialog naming O3 and both and stating 2 clabjects (a level is part of the delete); Cancel changes nothing', async () => {
         await clearDialog(page);
         const below = Object.values(await read(page)).filter((x) => x.cls === 'Model' && x.types.includes(need('O3'))).map((x) => x.id);
         for (const id of below) {
@@ -1903,27 +2038,241 @@ async function task19(page: Page): Promise<void> {
         const d = await dialogText(page);
         if (up) await dialogPress(page, 'Cancel');
         const a = await stateOf(page, []);
-        return [up && !!d && d.message.includes('Frame134123') && d.message.includes('Bike134123') && /\b2 other clabjects\b/.test(d.message)
+        return [up && !!d && d.message.includes("'O3'") && d.message.includes('Frame134123') && d.message.includes('Bike134123') && /\b2 clabjects\b/.test(d.message)
             && sameCounts(a.snap, b.snap) && a.sig === b.sig, JSON.stringify(d)];
     });
 }
 
+// ---------------------------------------------------------------- planning measurement #158: delete and one Ctrl+Z on the full BC1
+
+/** The current user's undo history as length and last entry timestamp (its change is what "quiet" waits on). */
+async function historySig(page: Page): Promise<string> {
+    return page.evaluate(async () => {
+        const st: any = await import('/src/redux/store.tsx');
+        const j: any = await import('/src/joiner/index.ts');
+        const u = st.statehistory?.[j.DUser?.current]?.undoable ?? [];
+        return `${u.length}:${u.length ? String(u[u.length - 1]?.timestamp ?? '') : ''}`;
+    });
+}
+
+/** Waits until the undo history has not changed for quietMs (at most maxMs). */
+async function historyQuiet(page: Page, quietMs = 450, maxMs = 30000): Promise<void> {
+    const end = Date.now() + maxMs;
+    let prev = await historySig(page);
+    let since = Date.now();
+    while (Date.now() < end && Date.now() - since < quietMs) {
+        await page.waitForTimeout(50);
+        const cur = await historySig(page);
+        if (cur !== prev) { prev = cur; since = Date.now(); }
+    }
+}
+
+/** A click on an empty spot of the MLM column (its bottom-left corner). */
+async function clickColumnEmpty(page: Page): Promise<void> {
+    const col = await page.locator('.dock-tabpane-active .mlm-column').first().boundingBox();
+    if (!col) throw new Error('no MLM column in the active tab');
+    await page.mouse.click(col.x + 8, col.y + col.height - 8);
+}
+
+/** A click on an empty spot of the canvas: a point whose topmost element is the React Flow pane itself. */
+async function clickCanvasEmpty(page: Page): Promise<void> {
+    const p = await page.evaluate((t: string) => {
+        const pane = document.querySelector(`${t} .react-flow__pane`) as HTMLElement | null;
+        if (!pane) return null;
+        const r = pane.getBoundingClientRect();
+        for (let v = r.top + 20; v < r.bottom - 20; v += 20) {
+            for (let u = r.left + 20; u < r.right - 20; u += 20) if (document.elementFromPoint(u, v) === pane) return { x: u, y: v };
+        }
+        return null;
+    }, TAB);
+    if (!p) throw new Error('no empty spot on the canvas pane');
+    await page.mouse.click(p.x, p.y);
+}
+
+/** Waits until no MLM operation runs (the delete's undo group is closed). */
+async function mlmIdle(page: Page, timeout = 60000): Promise<boolean> {
+    return page.evaluate(async (a: { ex: string; ms: number }) => {
+        const ex = await import(a.ex);
+        const end = Date.now() + a.ms;
+        while (ex.isExecuting() && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+        return !ex.isExecuting();
+    }, { ex: EX, ms: timeout });
+}
+
+/** The procedure of planning measurement #158: a click on an empty spot of the MLM column, the history quiet for
+ *  450 ms, a click on an empty spot of the canvas, quiet again, then Ctrl/Cmd+Z. */
+async function undo158(page: Page): Promise<boolean> {
+    await clickColumnEmpty(page);
+    await historyQuiet(page);
+    await clickCanvasEmpty(page);
+    await historyQuiet(page);
+    // Diagnostic: whether an MLM operation (and so its undo group) was still running when Ctrl+Z was pressed.
+    const busy = await page.evaluate(async (ex: string) => (await import(ex)).isExecuting() === true, EX);
+    await page.keyboard.press(`${MOD}+z`);
+    return busy;
+}
+
+/** The reader's view of some elements: name, types, potency, value (what "restored with types and values" compares). */
+async function shapes(page: Page, ids: string[]): Promise<Record<string, unknown>> {
+    const all = await read(page);
+    return Object.fromEntries(ids.map((x) => [x, all[x] ? { name: all[x].name, types: all[x].types, pot: all[x].pot, value: all[x].value ?? null, features: all[x].features ?? null } : null]));
+}
+
+async function task158(page: Page): Promise<void> {
+    for (const k of Object.keys(I)) delete I[k];
+
+    await step('#158 setup: the full BC1 (4 levels, 10 clabjects, 25 attributes, FrameMaterial) built through the shell in a fourth MLM project', async () => {
+        const pid = await newMlmProject(page, `S5_158_${Date.now()}`);
+        if (!pid) return [false, 'project not created or not opened'];
+        const deep = await page.evaluate(() => {
+            const w = window as any;
+            const idl = w.store.getState().idlookup;
+            const p = idl[w.LProject.getProject().id];
+            return (p?.models ?? []).find((m: string) => idl[m]?._state?.mlm?.role === 'deepModel') ?? null;
+        });
+        if (!deep) return [false, 'no deep model'];
+        I.deep = deep;
+        await click(page);
+        // As S5-M0's buildBc1 (requirements §1.1), through the shell only.
+        const built = await page.evaluate(async (a: { ex: string; ed: string; rd: string; deep: string }) => {
+            const w = window as any;
+            const ex = await import(a.ex);
+            const ed = await import(a.ed);
+            const rd = await import(a.rd);
+            const sel: any = await import('/src/redux/selectors/selectors.ts');
+            const S = sel.default ?? sel.Selectors;
+            const prim = (n: string) => w.LPointerTargetable.from(S.getPrimitiveType(n)).id as string;
+            const dm = () => rd.readDeepModel(w.store.getState(), a.deep);
+            const find = (path: string): string | null => {
+                const [x, y] = path.split('.');
+                const top = [...dm().elements.values()].find((e: any) => (e.cls === 'Clabject' || e.cls === 'Model') && e.name === x) as any;
+                if (!top) return null;
+                if (!y) return top.id;
+                const f = (top.features ?? []).map((id: string) => dm().elements.get(id)).find((e: any) => e && e.name === y);
+                return f ? f.id : null;
+            };
+            const until = async (f: () => any, ms = 20000) => { const end = Date.now() + ms; for (;;) { const v = f(); if (v) return v; if (Date.now() > end) return null; await new Promise((r) => setTimeout(r, 50)); } };
+            const failed: string[] = [];
+            const ok = (label: string, r: any) => { if (!r || r.ok !== true) failed.push(`${label}: ${JSON.stringify(r)}`); };
+            const O0 = find('O0') as string;
+            ed.setPotency(O0, { start: 1, end: 1, depth: 3 });
+            await until(() => dm().elements.get(O0)?.pot?.depth === 3);
+            let typeLevel = O0;
+            for (const n of ['O1', 'O2', 'O3']) {
+                ok(`addLevel ${n}`, await ex.executeAddLevel(a.deep, { typeModelId: typeLevel }));
+                typeLevel = await until(() => find(n));
+            }
+            const top = async (name: string, p: number[]) => ok(`top ${name}`, await ed.createTopClabject(a.deep, { levelId: O0, name, pot: { start: p[0], end: p[1], depth: p[2] } }));
+            await top('Bicycle', [1, 1, 3]);
+            await top('Component', [1, 1, 3]);
+            await top('Customer', [3, 3, 1]);
+            const EB = prim('EBoolean'), EDb = prim('EDouble'), ES = prim('EString');
+            const attr = async (owner: string, name: string, dataType: string, p?: number[]) => {
+                const req: any = { ownerId: find(owner), name, dataType };
+                if (p) req.pot = { start: p[0], end: p[1], depth: p[2] };
+                ok(`attr ${owner}.${name}`, await ex.executeAddAttribute(a.deep, req));
+            };
+            await attr('Bicycle', 'suitedForRace', EB, [1, 1, 1]);
+            await attr('Bicycle', 'suitedForToughTerrain', EB, [1, 1, 1]);
+            await attr('Bicycle', 'regularSalesPrice', EDb, [1, 1, 2]);
+            await attr('Component', 'weight', EDb, [1, 1, 2]);
+            await attr('Component', 'serialNumber', ES, [1, 1, 3]);
+            await attr('Customer', 'fullName', ES);
+            const enr = await ed.addEnumeration(a.deep, { levelId: O0, name: 'FrameMaterial', literals: ['steel', 'aluminum', 'carbon'] });
+            ok('addEnumeration FrameMaterial', enr);
+            const en = enr?.ok ? enr.created[0] : null;
+            const inst = async (type: string, target: string, name: string, values?: Record<string, string>) =>
+                ok(`instantiate ${type} -> ${target} ${name}`, await ex.executeInstantiate(a.deep, { typeId: find(type), targetModelId: find(target), name, values }));
+            await inst('Bicycle', 'O1', 'RacingBike', { suitedForRace: 'true', suitedForToughTerrain: 'false' });
+            await inst('Component', 'O1', 'RacingFrame');
+            await attr('RacingBike', 'uciCertified', EB, [1, 1, 1]);
+            for (const n of ['topTubeLength', 'downTubeLength', 'seatTubeLength']) await attr('RacingFrame', n, EDb, [1, 1, 1]);
+            if (en) await attr('RacingFrame', 'material', en, [1, 1, 1]);
+            await inst('RacingBike', 'O2', 'ChallengerA2XL', { regularSalesPrice: '4999.00', uciCertified: 'true' });
+            await attr('ChallengerA2XL', 'forTallCyclists', EB, [1, 1, 0]);
+            ed.setValue(find('ChallengerA2XL.forTallCyclists') as string, 'true');
+            await inst('RacingFrame', 'O2', 'RocketA1XL');
+            await inst('ChallengerA2XL', 'O3', 'Bike134123');
+            await inst('RocketA1XL', 'O3', 'Frame134123', { serialNumber: 's134123' });
+            await inst('Customer', 'O3', 'SusanStorm', { fullName: 'Susan Storm' });
+            const m = dm();
+            const els = [...m.elements.values()] as any[];
+            return {
+                failed,
+                ids: { Frame134123: find('Frame134123'), 'Frame134123.serialNumber': find('Frame134123.serialNumber'), RacingFrame: find('RacingFrame'), RocketA1XL: find('RocketA1XL') },
+                counts: { levels: els.filter((e) => e.cls === 'Model').length, clabjects: els.filter((e) => e.cls === 'Clabject').length, attributes: els.filter((e) => e.cls === 'Attribute').length },
+            };
+        }, { ex: EX, ed: ED, rd: RD, deep: need('deep') });
+        Object.assign(I, Object.fromEntries(Object.entries(built.ids).filter(([, v]) => !!v)));
+        await settled(page);
+        await relayout(page);
+        return [built.failed.length === 0 && built.counts.levels === 4 && !!I.Frame134123 && !!I['Frame134123.serialNumber'], JSON.stringify(built)];
+    });
+
+    // #158 (a): Frame134123 with the Delete key, three rounds (the measurement on S5-M0's flow failed in 2 of 3 runs).
+    await step('#158 (a) full BC1, three rounds: Frame134123 deleted with the Delete key; once it is gone (not waiting for the operation): MLM column click, history quiet, canvas click, quiet, one Ctrl+Z: Frame134123 and its slot serialNumber come back with "s134123" within 60 s, and the undo history is back to its length before the delete; when the Ctrl+Z is pressed no MLM operation (undo group) is still open', async () => {
+        const fr = need('Frame134123');
+        const sn = need('Frame134123.serialNumber');
+        const rounds: unknown[] = [];
+        for (let i = 0; i < 3; i++) {
+            await clearDialog(page);
+            await click(page);
+            await page.keyboard.press('Escape');
+            await pickNode(page, fr);
+            const b = await settled(page);
+            await page.keyboard.press('Delete');
+            // The user does not wait for the operation: once the node is gone, the procedure starts.
+            const g = await gone(page, [fr, sn]);
+            const busyAtUndo = await undo158(page);
+            const back = await waitUntil(page, (xs: string[]) => xs.every((x) => !!(window as any).store.getState().idlookup[x]), [fr, sn], 60000);
+            const value = await (async () => { const end = Date.now() + 60000; for (;;) { const v = (await read(page))[sn]?.value ?? null; if (v === 's134123' || Date.now() > end) return v; await page.waitForTimeout(250); } })();
+            const idle = await mlmIdle(page);
+            const u = await settled(page);
+            rounds.push({ i, g, busyAtUndo, hist: `${b.hist} -> ${u.hist}`, back, value, slotBack: !!(await read(page))[sn] });
+            if (!(g && !busyAtUndo && idle && back && value === 's134123' && (b.hist >= 99 || u.hist === b.hist))) return [false, JSON.stringify(rounds)];
+            await relayout(page);
+        }
+        return [true, JSON.stringify(rounds)];
+    });
+
+    // #158 (b): the cascade from RacingFrame through its menu.
+    await step('#158 (b) full BC1: "Delete (with instances)…" on RacingFrame, Confirm; then MLM column click, history quiet, canvas click, quiet, one Ctrl+Z: RacingFrame, RocketA1XL and Frame134123 and all their fields come back with their types and values within 60 s; when the Ctrl+Z is pressed no MLM operation (undo group) is still open', async () => {
+        await clearDialog(page);
+        await relayout(page);
+        const ids = closure(await read(page), [need('RacingFrame'), need('RocketA1XL'), need('Frame134123')]);
+        const before = await shapes(page, ids);
+        await click(page);
+        await nodeMenu(page, need('RacingFrame'));
+        await menuChoose(page, DELETE_ITEM);
+        if (!(await dialogUp(page))) return [false, 'no dialog'];
+        await dialogPress(page, 'Confirm');
+        // The user does not wait for the operation: once the elements are gone, the procedure starts.
+        const g = await gone(page, ids);
+        const busyAtUndo = await undo158(page);
+        const back = await waitUntil(page, (xs: string[]) => xs.every((x) => !!(window as any).store.getState().idlookup[x]), ids, 60000);
+        let after = await shapes(page, ids);
+        const end = Date.now() + 60000;
+        while (!eq(after, before) && Date.now() < end) { await page.waitForTimeout(500); after = await shapes(page, ids); }
+        const idle = await mlmIdle(page);
+        const missing = ids.filter((x) => !after[x]).map((x) => (before[x] as any)?.name ?? x);
+        return [g && !busyAtUndo && idle && back && eq(after, before), JSON.stringify({ n: ids.length, g, busyAtUndo, idle, back, missing, same: eq(after, before) })];
+    });
+}
+
 async function main(): Promise<number> {
+    // S5_ONLY=158 (or 17,18,19,158) runs only those parts, for a quick red/green run; unset, everything runs.
+    const only = process.env.S5_ONLY ? process.env.S5_ONLY.split(',').map((x) => x.trim()) : null;
+    const parts: [string, (p: Page) => Promise<void>][] = [['17', task17], ['18', task18], ['19', task19], ['158', task158]];
     const { browser, page } = await launch();
     try {
-        await task17(page);
-    } catch (e) {
-        check('s5Instantiate ran to the end (Task 17 part)', false, e instanceof Error ? e.stack ?? e.message : String(e));
-    }
-    try {
-        await task18(page);
-    } catch (e) {
-        check('s5Instantiate ran to the end (Task 18 part)', false, e instanceof Error ? e.stack ?? e.message : String(e));
-    }
-    try {
-        await task19(page);
-    } catch (e) {
-        check('s5Instantiate ran to the end (Task 19 part)', false, e instanceof Error ? e.stack ?? e.message : String(e));
+        for (const [name, run] of parts) {
+            if (only && !only.includes(name)) continue;
+            try {
+                await run(page);
+            } catch (e) {
+                check(`s5Instantiate ran to the end (${name} part)`, false, e instanceof Error ? e.stack ?? e.message : String(e));
+            }
+        }
     } finally {
         await browser.close();
     }
