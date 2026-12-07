@@ -2045,26 +2045,32 @@ async function task19(page: Page): Promise<void> {
 
 // ---------------------------------------------------------------- planning measurement #158: delete and one Ctrl+Z on the full BC1
 
-/** The current user's undo history as length and last entry timestamp (its change is what "quiet" waits on). */
+/** The current user's undo history length (its change is what "quiet" waits on, as in the planning's procedure). */
 async function historySig(page: Page): Promise<string> {
     return page.evaluate(async () => {
         const st: any = await import('/src/redux/store.tsx');
         const j: any = await import('/src/joiner/index.ts');
-        const u = st.statehistory?.[j.DUser?.current]?.undoable ?? [];
-        return `${u.length}:${u.length ? String(u[u.length - 1]?.timestamp ?? '') : ''}`;
+        return String(st.statehistory?.[j.DUser?.current]?.undoable?.length ?? -1);
     });
 }
 
 /** Waits until the undo history has not changed for quietMs (at most maxMs). */
 async function historyQuiet(page: Page, quietMs = 450, maxMs = 30000): Promise<void> {
-    const end = Date.now() + maxMs;
-    let prev = await historySig(page);
-    let since = Date.now();
-    while (Date.now() < end && Date.now() - since < quietMs) {
-        await page.waitForTimeout(50);
-        const cur = await historySig(page);
-        if (cur !== prev) { prev = cur; since = Date.now(); }
-    }
+    // Polled in the page (every 20 ms, no round trip per poll), so the wait ends when the history has been quiet for
+    // quietMs and not later (a slower poll let the operation finish first and hid #158 on c5bcee5ac).
+    await page.evaluate(async (a: { quietMs: number; maxMs: number }) => {
+        const st: any = await import('/src/redux/store.tsx');
+        const j: any = await import('/src/joiner/index.ts');
+        const len = () => st.statehistory?.[j.DUser?.current]?.undoable?.length ?? -1;
+        const end = Date.now() + a.maxMs;
+        let prev = len();
+        let since = Date.now();
+        while (Date.now() < end && Date.now() - since < a.quietMs) {
+            await new Promise((r) => setTimeout(r, 20));
+            const cur = len();
+            if (cur !== prev) { prev = cur; since = Date.now(); }
+        }
+    }, { quietMs, maxMs });
 }
 
 /** A click on an empty spot of the MLM column (its bottom-left corner). */
@@ -2235,27 +2241,67 @@ async function task158(page: Page): Promise<void> {
         return [true, JSON.stringify(rounds)];
     });
 
-    // #158 (b): the cascade from RacingFrame through its menu.
-    await step('#158 (b) full BC1: "Delete (with instances)…" on RacingFrame, Confirm; then MLM column click, history quiet, canvas click, quiet, one Ctrl+Z: RacingFrame, RocketA1XL and Frame134123 and all their fields come back with their types and values within 60 s; when the Ctrl+Z is pressed no MLM operation (undo group) is still open', async () => {
+    // #158 (b): the cascade from RacingFrame through its menu, with the planning's procedure (verification of
+    // c5bcee5ac, 2026-12-07): the click/quiet procedure (quiet 600 ms) before the menu; after Confirm, wait only until
+    // the three clabjects are gone from the deep model and their nodes from the canvas; the same procedure; Ctrl+Z.
+    // A timeline (ms from the start; busy = isExecuting(); hist = undoable length) goes into the detail.
+    await step('#158 (b) full BC1: click/quiet procedure, "Delete (with instances)…" on RacingFrame, Confirm; once RacingFrame, RocketA1XL and Frame134123 are gone from the deep model and the canvas: MLM column click, 600 ms, canvas click, 600 ms, one Ctrl+Z: the three clabjects and all their fields come back with their types and values within 60 s; no MLM operation (undo group) is still open at the Ctrl+Z', async () => {
         await clearDialog(page);
         await relayout(page);
-        const ids = closure(await read(page), [need('RacingFrame'), need('RocketA1XL'), need('Frame134123')]);
+        const three = [need('RacingFrame'), need('RocketA1XL'), need('Frame134123')];
+        const ids = closure(await read(page), three);
         const before = await shapes(page, ids);
-        await click(page);
+        const t0 = Date.now();
+        const tl: unknown[] = [];
+        const mark = async (what: string) => {
+            const s = await page.evaluate(async (ex: string) => {
+                const st: any = await import('/src/redux/store.tsx');
+                const j: any = await import('/src/joiner/index.ts');
+                return { busy: (await import(ex)).isExecuting() === true, hist: st.statehistory?.[j.DUser?.current]?.undoable?.length ?? -1 };
+            }, EX);
+            tl.push({ what, ms: Date.now() - t0, ...s });
+            return s.busy;
+        };
+        await mark('start');
+        await clickColumnEmpty(page);
+        await historyQuiet(page, 600);
+        await clickCanvasEmpty(page);
+        await historyQuiet(page, 600);
         await nodeMenu(page, need('RacingFrame'));
         await menuChoose(page, DELETE_ITEM);
         if (!(await dialogUp(page))) return [false, 'no dialog'];
         await dialogPress(page, 'Confirm');
-        // The user does not wait for the operation: once the elements are gone, the procedure starts.
-        const g = await gone(page, ids);
-        const busyAtUndo = await undo158(page);
+        await mark('confirm');
+        // The user does not wait for the operation: once the three are gone from the deep model and the canvas.
+        const g = await waitUntil(page, (a: { rd: string; deep: string; three: string[]; tab: string }) => {
+            const w = window as any;
+            const idl = w.store.getState().idlookup;
+            const drawn = [...document.querySelectorAll(`${a.tab} .react-flow__node`)].map((e) => idl[e.getAttribute('data-id') ?? '']?.model);
+            const m = w.__s5rd?.readDeepModel?.(w.store.getState(), a.deep);
+            if (!m) { import(a.rd).then((x) => { w.__s5rd = x; }); return false; }
+            return a.three.every((x) => !m.elements.has(x) && !drawn.includes(x));
+        }, { rd: RD, deep: need('deep'), three, tab: TAB }, 60000);
+        await mark('three gone');
+        // A user who has seen the nodes go clicks and presses Ctrl+Z about 600 ms apart; they cannot see the history. A
+        // history-quiet wait here let the delete's own entries (one per awaited step) push the Ctrl+Z past the end of the
+        // group in this harness, while the planning's run of c5bcee5ac pressed it 1.3 s after the nodes went, inside the
+        // group. So these two waits are fixed.
+        await clickColumnEmpty(page);
+        await page.waitForTimeout(600);
+        await clickCanvasEmpty(page);
+        await page.waitForTimeout(600);
+        const busyAtUndo = await mark('just before Ctrl+Z');
+        await page.keyboard.press(`${MOD}+z`);
+        await page.waitForTimeout(250);
+        await mark('just after Ctrl+Z');
         const back = await waitUntil(page, (xs: string[]) => xs.every((x) => !!(window as any).store.getState().idlookup[x]), ids, 60000);
         let after = await shapes(page, ids);
         const end = Date.now() + 60000;
         while (!eq(after, before) && Date.now() < end) { await page.waitForTimeout(500); after = await shapes(page, ids); }
         const idle = await mlmIdle(page);
+        await mark('end');
         const missing = ids.filter((x) => !after[x]).map((x) => (before[x] as any)?.name ?? x);
-        return [g && !busyAtUndo && idle && back && eq(after, before), JSON.stringify({ n: ids.length, g, busyAtUndo, idle, back, missing, same: eq(after, before) })];
+        return [g && !busyAtUndo && idle && back && eq(after, before), JSON.stringify({ n: ids.length, g, busyAtUndo, idle, back, missing, same: eq(after, before), tl })];
     });
 }
 

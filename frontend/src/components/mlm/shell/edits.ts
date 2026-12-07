@@ -309,19 +309,8 @@ export function setLiterals(enumeratorId: Id, literals: readonly string[]): Prom
 /** The message of a delete the user cancelled in the confirmation (deleteWithCascade, stage 'plan'). */
 export const DELETE_CANCELLED = 'Delete cancelled.';
 
-/** How long one element may take to leave the store before its delete counts as failed, in ms. */
+/** How long a delete may take to leave the store before it counts as failed, in ms. */
 const DELETE_WAIT_MS = 5000;
-
-/** True once the element is no longer in idlookup (after a flush), false after `ms`. */
-async function goneWithin(id: Id, ms = DELETE_WAIT_MS): Promise<boolean> {
-    await flushCommit();
-    try {
-        await waitFor(`the delete of ${id}`, () => !idl()[id], ms);
-        return true;
-    } catch {
-        return false;
-    }
-}
 
 /** Every DVertex of an element, over the whole lookup (the test of EditorV2.tsx:216; no graph id is given here). */
 export const vertexIdsOf = (elementId: Id): Id[] => {
@@ -338,15 +327,16 @@ export function vertexOf(elementId: Id): Id | null {
  * FR-5.2, FR-5.3 (§5.3 with the amendment of 2026-11-30): planDelete gives the set and the summary; `confirm` is asked
  * only when clabjects other than the requested ones go (instances, or the clabjects of a deleted level), with their
  * names by level, then name (C6); a model changed while the dialog was open deletes nothing. Then, inside one undo
- * group and in planDelete's `order`, one element at a time, each waited for until it has left the store:
- * - an element with a vertex goes with `syncDeleteVertex(vertex)` (its edges, then the element), with `L(id).delete()`
- *   as the fallback when it outlives that call (`syncDeleteVertex` returns silently when it cannot use the vertex);
+ * group, every delete is issued in planDelete's `order` in one synchronous pass, then waited for once:
+ * - an element with a vertex goes with `syncDeleteVertex(vertex)` (its edges, then the element);
  * - one without (fields without a node, enumerators) with `L(id).delete()`; an enumerator goes with its literals
  *   (Elias C19: its `.delete()` leaves the DEnumLiteral records);
  * - every DVertex of a deleted element is deleted too (the element's `.delete()` leaves them; S5-M2 C22; one graph per
- *   deep model is a known limit: the edges of a vertex in a second graph are not deleted).
- * The group then closes as every operation's does (flush, 300 ms, flush), with no wait for a quiet store (see the end
- * of the body: #158). A refusal and a cancel return stage 'plan' and change nothing.
+ *   deep model is a known limit: the edges of a vertex in a second graph are not deleted);
+ * - what is still in the store after the wait is deleted with `L(id).delete()` and waited for again (S5-M0's
+ *   fallback: `syncDeleteVertex` returns silently when it cannot use the vertex).
+ * The group then closes as every operation's does (flush, 300 ms, flush), with no wait for a quiet store (#158: see
+ * the body). A refusal and a cancel return stage 'plan' and change nothing.
  */
 export function deleteWithCascade(modelId: Id, ids: readonly Id[], confirm: (s: DeletePlan['summary'], names: readonly string[]) => Promise<boolean>): Promise<ExecResult> {
     return runExclusive(async () => {
@@ -368,35 +358,44 @@ export function deleteWithCascade(modelId: Id, ids: readonly Id[], confirm: (s: 
         }
 
         return carryOut(async () => {
+            // Planning measurement #158: every delete is issued in one synchronous pass (as S5-M2) and waited for once,
+            // so the group closes within a few hundred ms of the last visible change. Awaiting each element and each
+            // vertex in turn (S5-M0) kept the group open for seconds after the nodes had gone (measured 2026-12-07 on
+            // :3079 at BC1: Ctrl+Z 1.4 s after the three clabjects went, operation still running, nothing restored).
+            // No untilQuiet either: it held the group open while the history was quiet. The canvas writes that S5-M0's
+            // untilQuiet waited for (its BUG-2) came from the vertices M0 left behind; they are deleted here.
+            const elements = plan.order.filter((x) => !!idl()[x]);
+            const literals: Id[] = [];
             const vertices: Id[] = [];
-            for (const x of plan.order) {
-                if (!idl()[x]) continue;
+            for (const x of elements) {
                 const vs = vertexIdsOf(x);
                 vertices.push(...vs);
                 if (idl()[x]?.className === 'DEnumerator') {
-                    for (const l of literalIds(x)) {
-                        L(l)?.delete();
-                        if (!(await goneWithin(l))) throw new Error(`Jjodel did not delete the literal '${idl()[l]?.name ?? l}'.`);
-                    }
+                    const ls = literalIds(x);
+                    for (const l of ls) L(l)?.delete();
+                    literals.push(...ls);
                 }
-                if (vs.length > 0) {
-                    syncDeleteVertex(vs[0]);
-                    if (await goneWithin(x)) continue;
-                    console.warn('[mlm] deleteWithCascade: the element outlived syncDeleteVertex; deleting it directly', { element: x, vertex: vs[0] });
+                if (vs.length > 0) syncDeleteVertex(vs[0]);
+                else L(x).delete();
+            }
+            for (const v of vertices) L(v)?.delete();
+            const left = (): Id[] => [...elements, ...literals, ...vertices].filter((x) => !!idl()[x]);
+            await flushCommit();
+            try {
+                await waitFor('the deleted elements, their literals and vertices to leave the store', () => left().length === 0, DELETE_WAIT_MS);
+            } catch {
+                // S5-M0's fallback, after the single wait: what outlived the pass (syncDeleteVertex returns silently when it
+                // cannot use the vertex, canvasToJjom.ts:490) is deleted directly, then waited for once more.
+                const survivors = left();
+                console.warn('[mlm] deleteWithCascade: deleting directly what outlived the first pass', survivors);
+                for (const x of survivors) { try { L(x)?.delete(); } catch { /* reported below */ } }
+                await flushCommit();
+                try {
+                    await waitFor('the survivors of the delete to leave the store', () => left().length === 0, DELETE_WAIT_MS);
+                } catch {
+                    throw new Error(`Jjodel did not delete ${left().map((x) => `'${nameOfEl(x)}'`).join(', ')}.`);
                 }
-                L(x).delete();
-                if (!(await goneWithin(x))) throw new Error(`Jjodel did not delete '${nameOfEl(x)}'.`);
             }
-            for (const v of vertices) {
-                if (!idl()[v]) continue;
-                L(v)?.delete();
-                if (!(await goneWithin(v))) throw new Error(`Jjodel did not delete the vertex ${v}.`);
-            }
-            // No untilQuiet here (planning measurement #158, measured 2026-12-07 on :3079): it kept the group open for at
-            // least 600 ms after the last store change, and a user's clicks restarted it, while the undo history stayed
-            // quiet; a Ctrl+Z pressed in that window was applied inside the open group (busyAtUndo true) and undid only
-            // part of the delete. The canvas writes that S5-M0's untilQuiet waited for (its BUG-2) came from the vertices
-            // M0 left behind; the vertices are deleted above, inside the group.
         });
     });
 }
