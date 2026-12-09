@@ -335,6 +335,16 @@ async function task20(page: Page): Promise<void> {
         return [Object.values(out).every((v) => v === true), JSON.stringify(out)];
     });
 
+    await step('T20 review F1: clickPane (lib.ts) in a tab without an MLM column returns within 3 s (no wait for a missing column)', async () => {
+        // The column's class is taken off for the call, so to clickPane the active tab looks like a two-level tab.
+        await page.evaluate((sel: string) => document.querySelector(sel)?.classList.replace('mlm-column', 'mlm-column-off'), COL);
+        const t0 = Date.now();
+        const err = await clickPane(page).then(() => null, (e: unknown) => String(e));
+        const ms = Date.now() - t0;
+        await page.evaluate(() => document.querySelector('.dock-tabpane-active .mlm-column-off')?.classList.replace('mlm-column-off', 'mlm-column'));
+        return [err === null && ms < 3000, JSON.stringify({ ms, err })];
+    });
+
     // Part B: BC1 plus Customer.
     if (!(await step('T20 setup B: a new MLM project with BC1 plus Customer (3, 3, 1) built through the shell', async () => {
         const [ok, d] = await openProjectWithDeep(page, `S6_T20B_${Date.now()}`);
