@@ -14,7 +14,7 @@ import { Selectors } from '../../../joiner';
 import { buildIndex } from '../../../model/mlm/deepIndex';
 import { effectivePotency, formatPotency } from '../../../model/mlm/potency';
 import type { DeepAttribute, DeepClabject, DeepElement, DeepModel, Id, StoredPotency } from '../../../model/mlm/types';
-import { executeAddAttribute } from '../shell/executor';
+import { executeAddAttribute, isExecuting } from '../shell/executor';
 import { rename, setFlag, setPotency } from '../shell/edits';
 import { MLM_STYLE as S, PotencyInputs, potencyFromInputs } from './LevelsSection';
 import { ValueEditor, dataTypeChoices, useMlmBusy } from './InstantiateForm';
@@ -122,7 +122,15 @@ export interface SelectionSectionProps {
 function NameEditor(props: { id: Id; name: string }): JSX.Element {
     const [draft, setDraft] = useState(props.name);
     useEffect(() => setDraft(props.name), [props.name, props.id]);
-    const commit = () => { const n = draft.trim(); if (n !== '' && n !== props.name) rename(props.id, n); else setDraft(props.name); };
+    const commit = () => {
+        const n = draft.trim();
+        if (n === '' || n === props.name) { setDraft(props.name); return; }
+        // While another MLM operation runs, rename writes nothing (it alerts): the input goes back to the stored name
+        // (review S6-M4 F5).
+        const busy = isExecuting();
+        rename(props.id, n);
+        if (busy) setDraft(props.name);
+    };
     return (
         <input className="mlm-selection__name form-control form-control-sm" aria-label="name" value={draft}
             onChange={(e) => setDraft(e.target.value)} onBlur={commit}

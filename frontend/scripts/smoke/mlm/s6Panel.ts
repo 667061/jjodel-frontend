@@ -777,6 +777,28 @@ async function task21(page: Page): Promise<void> {
             JSON.stringify({ formDisabled, menuItem, stillBusy, enabledAfter, menuAfter, formThere: await page.locator(form).count() })];
     });
 
+    await step('T21 review F5: while the executor\'s lock is held, a value typed in weight and a name typed for RocketA1XL are not stored, and both inputs go back to the stored text', async () => {
+        await selectClabject(page, 'RocketA1XL');
+        const w = need('RocketA1XL.weight');
+        const stored = (await read(page))[w]?.value ?? null;
+        await page.evaluate(async (ex: string) => {
+            const m = await import(ex);
+            (window as any).__s6op = m.runExclusive(() => new Promise((r) => { (window as any).__s6release = () => r({ ok: true, created: [] }); }));
+        }, EX);
+        await page.locator(valueOf('weight')).first().fill('1.5');
+        await page.locator(valueOf('weight')).first().press('Enter');
+        await page.locator(`${SEL} input.mlm-selection__name`).fill('RocketX');
+        await page.locator(`${SEL} input.mlm-selection__name`).press('Enter');
+        await page.waitForTimeout(500);
+        const shownValue = await page.locator(valueOf('weight')).first().inputValue();
+        const shownName = await page.locator(`${SEL} input.mlm-selection__name`).inputValue();
+        await page.evaluate(async () => { (window as any).__s6release?.(); await (window as any).__s6op; });
+        await mlmIdle(page);
+        const els = await read(page);
+        const ok = shownValue === (stored ?? '') && shownName === 'RocketA1XL' && els[w]?.value === stored && els[need('RocketA1XL')]?.name === 'RocketA1XL';
+        return [ok, JSON.stringify({ stored, shownValue, shownName, after: { value: els[w]?.value ?? null, name: els[need('RocketA1XL')]?.name } })];
+    });
+
     await step('T21 clickPane (lib.ts) arms Undo in the MLM tab: after a reload, a pane click alone sets U.userHasInteracted and statehistory.globalcanundostate', async () => {
         // Save, reload (U.userHasInteracted starts false again), reopen the project: the deep model opens in the MLM tab.
         await page.evaluate(async () => {

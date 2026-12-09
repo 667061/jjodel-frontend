@@ -89,8 +89,11 @@ export function ValueEditor(props: { attributeId: Id; dataType: DataTypeRef | nu
     if (w.kind === 'select') return <Choice className="mlm-value" options={w.options} value={value ?? ''} onChange={(v) => setValue(attributeId, normaliseValue(v))} />;
     const commit = () => {
         const v = normaliseValue(draft);
-        setDraft(v ?? '');
+        // While another MLM operation runs, setValue writes nothing (it alerts): the input goes back to the stored value
+        // (review S6-M4 F5).
+        const written = v !== value && !isExecuting();
         if (v !== value) setValue(attributeId, v);
+        setDraft(written ? v ?? '' : value ?? '');
     };
     return (
         <input className="mlm-value form-control form-control-sm" aria-label="value" value={draft}
