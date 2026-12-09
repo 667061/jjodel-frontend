@@ -1084,7 +1084,20 @@ async function task22(page: Page): Promise<void> {
         return [ok, JSON.stringify((await problems(page)).records.filter((r) => r.rule === 'WF-17'))];
     });
 
-    await step('T22 NFR-2.1 sample: RacingBike potency 2 1 1 is stored and WF-9 is listed; save and reload succeed, and the same records come back', async () => {
+    await step('T22 review F14 NFR-2.1 fixtures made through the column: "920 gr" in weight (WF-14 on it), RacingFrame potency 1 1 1 (WF-10 on RocketA1XL), ChallengerA2XL potency 1 1 0 (WF-6 on Bike134123) are stored and listed', async () => {
+        await selectClabject(page, 'RocketA1XL');
+        await page.locator(valueOf('weight')).first().fill('920 gr');
+        await page.locator(valueOf('weight')).first().press('Enter');
+        await selectClabject(page, 'RacingFrame');
+        await typePotency(page, '1', '1', '1');
+        await selectClabject(page, 'ChallengerA2XL');
+        await typePotency(page, '1', '1', '0');
+        const want = [['WF-14', need('RocketA1XL.weight')], ['WF-10', need('RocketA1XL')], ['WF-6', need('Bike134123')]];
+        const ok = await waitUntil(page, (a: { sel: string; want: string[][] }) => a.want.every(([r, el]) => !!document.querySelector(`${a.sel} .mlm-problems__record[data-rule="${r}"][data-element="${el}"]`)), { sel: PROB, want }, 5000);
+        return [ok, JSON.stringify((await problems(page)).records.filter((r) => ['WF-14', 'WF-10', 'WF-6'].includes(r.rule)).map((r) => `${r.rule}|${r.text}`))];
+    });
+
+    await step('T22 NFR-2.1 sample: RacingBike potency 2 1 1 is stored and WF-9 is listed; save and reload succeed, and the same records come back, WF-14, WF-10 and WF-6 of review F14 among them', async () => {
         await selectClabject(page, 'RacingBike');
         await typePotency(page, '2', '1', '1');
         const listed = await waitUntil(page, (a: { sel: string; el: string }) => !!document.querySelector(`${a.sel} .mlm-problems__record[data-rule="WF-9"][data-element="${a.el}"]`), { sel: PROB, el: need('RacingBike') }, 5000);
@@ -1111,7 +1124,8 @@ async function task22(page: Page): Promise<void> {
         const reopened = await waitUntil(page, (sel: string) => document.querySelectorAll(`${sel} .mlm-problems__record`).length > 0, PROB, WAIT_MS);
         await page.waitForTimeout(1500);
         const after = (await problems(page)).records.map((r) => `${r.rule}|${r.element}|${r.text}`).sort();
-        return [listed && saved === true && reopened && eq(before, after), JSON.stringify({ listed, saved, reopened, same: eq(before, after), n: before.length })];
+        const fixtures = ['WF-9', 'WF-14', 'WF-10', 'WF-6'].every((r) => after.some((x) => x.startsWith(`${r}|`)));
+        return [listed && saved === true && reopened && eq(before, after) && fixtures, JSON.stringify({ listed, saved, reopened, same: eq(before, after), fixtures, n: before.length })];
     });
 
     await step('T22 NFR-6 (review F2): each run shows lastMs as "Checked in <n> ms" (five "Check now" samples), and the check logs nothing to the console', async () => {
