@@ -169,7 +169,8 @@ export function InstantiateForm({ modelId, m, typeId, targetLevelId, onClose, on
                             <label key={f.key} style={{ ...S.row, fontSize: 12, marginTop: 4 }}>{f.name}
                                 {w.kind === 'select'
                                     ? <Choice className="mlm-instantiate__value" field={f.name} options={w.options} value={v} onChange={set} />
-                                    : <input className="mlm-instantiate__value form-control form-control-sm" data-field={f.name} aria-label={f.name} value={v} onChange={(e) => set(e.target.value)} />}
+                                    : <input className="mlm-instantiate__value form-control form-control-sm" data-field={f.name} aria-label={f.name} value={v} onChange={(e) => set(e.target.value)}
+                                        onKeyDown={(e) => { if (e.key === 'Enter' && !busy) { e.preventDefault(); void submit(); } }} />}
                             </label>
                         );
                     })}

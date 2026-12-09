@@ -152,7 +152,8 @@ export function LevelsSection({ modelId, m, onCreate }: LevelsSectionProps): JSX
                     {open === 'untyped' && isTop && (
                         <div className={`mlm-levels__untyped-form ${C.form}`} style={S.form}>
                             <input className="mlm-levels__untyped-name form-control form-control-sm" placeholder="name" aria-label="name"
-                                value={untyped.name} onChange={(e) => setUntyped({ ...untyped, name: e.target.value })} />
+                                value={untyped.name} onChange={(e) => setUntyped({ ...untyped, name: e.target.value })}
+                                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void createUntyped(); } }} />
                             <div style={{ ...S.row, marginTop: 4 }}>
                                 <span className={C.note} style={S.note}>potency</span>
                                 <PotencyInputs values={untyped.pot} onChange={(pot) => setUntyped({ ...untyped, pot })} onEnter={createUntyped} />
@@ -170,7 +171,8 @@ export function LevelsSection({ modelId, m, onCreate }: LevelsSectionProps): JSX
                     {open === 'enum' && (
                         <div className={`mlm-levels__enum-form ${C.form}`} style={S.form}>
                             <input className="mlm-levels__enum-name form-control form-control-sm" placeholder="name" aria-label="enumeration name"
-                                value={enumForm.name} onChange={(e) => setEnumForm({ ...enumForm, name: e.target.value })} />
+                                value={enumForm.name} onChange={(e) => setEnumForm({ ...enumForm, name: e.target.value })}
+                                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void createEnum(); } }} />
                             <input className="mlm-levels__enum-literals form-control form-control-sm" placeholder="literals, separated by commas" aria-label="literals"
                                 style={{ marginTop: 4 }} value={enumForm.literals} onChange={(e) => setEnumForm({ ...enumForm, literals: e.target.value })}
                                 onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void createEnum(); } }} />

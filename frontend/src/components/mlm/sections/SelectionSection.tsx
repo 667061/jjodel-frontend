@@ -78,6 +78,8 @@ export function AddAttributeForm(props: { modelId: Id; m: DeepModel; clabjectId:
     const [pot, setPot] = useState<[string, string, string]>(['', '', '']);
     const [message, setMessage] = useState<string | null>(null);
     const busy = useMlmBusy();
+    // Enter in any field of the form submits it (§5.3; review S6-M4 F13).
+    const onEnter = () => { if (!busy) void submit(); };
     const submit = async () => {
         const p = potencyFromInputs(...pot);
         if (!p.ok) { setMessage(p.message); return; }
@@ -90,11 +92,12 @@ export function AddAttributeForm(props: { modelId: Id; m: DeepModel; clabjectId:
     return (
         <div className={`mlm-add-attribute ${C.form}`} style={S.form}>
             <div style={{ fontSize: 12, fontWeight: 600 }}>Add attribute to {m.elements.get(clabjectId)?.name ?? clabjectId}</div>
-            <input className="mlm-add-attribute__name form-control form-control-sm" placeholder="name" aria-label="name" value={name} onChange={(e) => setName(e.target.value)} />
+            <input className="mlm-add-attribute__name form-control form-control-sm" placeholder="name" aria-label="name" value={name} onChange={(e) => setName(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); onEnter(); } }} />
             <select className="mlm-add-attribute__type form-select form-select-sm" aria-label="data type" style={{ marginTop: 4 }} value={dataType} onChange={(e) => setDataType(e.target.value)}>
                 {choices.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
-            <div style={{ ...S.row, fontSize: 12, marginTop: 4 }}>potency <PotencyInputs values={pot} onChange={setPot} /></div>
+            <div style={{ ...S.row, fontSize: 12, marginTop: 4 }}>potency <PotencyInputs values={pot} onChange={setPot} onEnter={onEnter} /></div>
             {message && <div className={`mlm-add-attribute__message ${C.error}`} style={S.error}>{message}</div>}
             <div style={{ ...S.row, marginTop: 4 }}>
                 <button type="button" className="mlm-add-attribute__submit btn btn-sm btn-primary" disabled={busy} onClick={submit}>Add</button>

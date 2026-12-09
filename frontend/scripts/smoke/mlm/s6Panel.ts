@@ -312,6 +312,22 @@ async function task20(page: Page): Promise<void> {
         return [ok, `message: ${await textOf(page, `${LEVELS} .mlm-levels__message`)}`];
     });
 
+    await step('T20 review F13: Enter in the name of "+ untyped clabject" creates Thing2; Enter in the name of "+ enumeration" creates Shade', async () => {
+        await pickLevel(page, 'O0');
+        if (!(await page.locator(`${LEVELS} .mlm-levels__untyped-form`).count())) await page.locator(`${LEVELS} button.mlm-levels__add-untyped`).first().click({ timeout: 10000 });
+        await page.locator(`${LEVELS} .mlm-levels__untyped-form input.mlm-levels__untyped-name`).fill('Thing2');
+        await page.locator(`${LEVELS} .mlm-levels__untyped-form input.mlm-levels__untyped-name`).press('Enter');
+        await mlmIdle(page);
+        const thing = await readUntil(page, (x) => !!clabjectNamed(x, 'Thing2'), 5000);
+        await page.locator(`${LEVELS} button.mlm-levels__add-enum`).first().click({ timeout: 10000 });
+        await page.locator(`${LEVELS} .mlm-levels__enum-form input.mlm-levels__enum-name`).fill('Shade');
+        await page.locator(`${LEVELS} .mlm-levels__enum-form input.mlm-levels__enum-literals`).fill('dark, light');
+        await page.locator(`${LEVELS} .mlm-levels__enum-form input.mlm-levels__enum-name`).press('Enter');
+        await mlmIdle(page);
+        const shade = await waitUntil(page, () => Object.values((window as any).store.getState().idlookup as Record<string, any>).some((x) => x?.className === 'DEnumerator' && x.name === 'Shade'), undefined, 5000);
+        return [thing.ok && shade, JSON.stringify({ thing2: thing.ok, shade })];
+    });
+
     await step('T20 R-TYP-5 "+ untyped clabject" is offered with O0 selected and not with O1 selected', async () => {
         await pickLevel(page, 'O0');
         const onTop = await visible(page, `${LEVELS} button.mlm-levels__add-untyped`);
@@ -795,6 +811,34 @@ async function task21(page: Page): Promise<void> {
         await mlmIdle(page);
         const { els, ok } = await readUntil(page, (x) => (x[need('RocketA1XL')]?.features ?? []).filter((f) => x[f]?.name === 'weight').length === 2, 20000);
         return [ok && eq(types, want), JSON.stringify({ types, weights: (els[need('RocketA1XL')]?.features ?? []).filter((f) => els[f]?.name === 'weight').length })];
+    });
+
+    await step('T21 review F13: in "+ attribute" Enter in the name adds height, and Enter in a potency input adds depthX (1, 1, 0); in the Instantiate form Enter in a value field creates Frame134123e', async () => {
+        await selectClabject(page, 'RocketA1XL');
+        const form = `${SEL} .mlm-add-attribute`;
+        const openAdd = async () => { if (!(await page.locator(form).count())) await page.locator(`${SEL} button.mlm-selection__add-attribute`).click({ timeout: 10000 }); };
+        const has = (x: Els, n: string) => (x[need('RocketA1XL')]?.features ?? []).some((f) => x[f]?.name === n);
+        await openAdd();
+        await page.locator(`${form} input.mlm-add-attribute__name`).fill('height');
+        await page.locator(`${form} input.mlm-add-attribute__name`).press('Enter');
+        await mlmIdle(page);
+        const height = (await readUntil(page, (x) => has(x, 'height'), 5000)).ok;
+        await openAdd();
+        await page.locator(`${form} input.mlm-add-attribute__name`).fill('depthX');
+        await page.locator(`${form} .mlm-potency input[data-part="start"]`).fill('1');
+        await page.locator(`${form} .mlm-potency input[data-part="end"]`).fill('1');
+        await page.locator(`${form} .mlm-potency input[data-part="depth"]`).fill('0');
+        await page.locator(`${form} .mlm-potency input[data-part="depth"]`).press('Enter');
+        await mlmIdle(page);
+        const depthX = (await readUntil(page, (x) => has(x, 'depthX'), 5000)).ok;
+        await page.locator(`${SEL} button.mlm-selection__instantiate`).click({ timeout: 10000 });
+        const inst = `${SEL} .mlm-instantiate`;
+        await page.locator(`${inst} input.mlm-instantiate__name`).fill('Frame134123e');
+        await page.locator(`${inst} .mlm-instantiate__value[data-field="serialNumber"]`).fill('s9');
+        await page.locator(`${inst} .mlm-instantiate__value[data-field="serialNumber"]`).press('Enter');
+        await mlmIdle(page);
+        const made = (await readUntil(page, (x) => !!clabjectNamed(x, 'Frame134123e'), 5000)).ok;
+        return [height && depthX && made, JSON.stringify({ height, depthX, frame134123e: made })];
     });
 
     await step('T21 Review Focus 3: while an MLM operation runs (the executor\'s lock held), the form\'s Instantiate button and the node menu\'s "Instantiate…" are disabled; both are enabled again after it', async () => {
