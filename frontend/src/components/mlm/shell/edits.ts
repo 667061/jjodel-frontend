@@ -18,6 +18,7 @@ import { U } from '../../../common/U';
 import { createInstance } from '../../editor-v2/hooks/createAdapter';
 import { syncDeleteVertex } from '../../editor-v2/sync/canvasToJjom';
 import { buildIndex } from '../../../model/mlm/deepIndex';
+import { runChecker } from '../../../model/mlm/checker/runChecker';
 import { MLM_TYPES_PACKAGE } from '../../../model/mlm/languageSpec';
 import { planAddEnumeration, planDelete } from '../../../model/mlm/plans';
 import type { DeletePlan, Refusal } from '../../../model/mlm/plans';
@@ -95,14 +96,50 @@ async function carryOut(build: (created: Id[]) => Promise<void>): Promise<ExecRe
 
 // ---------------------------------------------------------------- single-gesture edits
 
-/** Stores start, end, depth (null clears that slot), in one call: one undo entry. */
-export function setPotency(id: Id, p: StoredPotency): void {
-    if (busy()) return;
+/**
+ * The potency bound of a typed element (decision 0015; architecture §5.3, amendment of 2026-12-07; FR-5.4): applies
+ * `p` to element `id` in a copy of `m`, runs WF-10 alone on the copy, and returns the message of a WF-10 record on
+ * `id`, else null. Pure: `m` is not changed. An untyped element, a WF-9 triple (WF-10 skips WF-9's case) and a record
+ * on another element are not refusals; an id that is not in `m` gives null.
+ */
+export function potencyRefusal(m: DeepModel, id: Id, p: StoredPotency): string | null {
+    const e = m.elements.get(id);
+    if (!e) return null;
+    const elements = new Map(m.elements);
+    elements.set(id, { ...e, pot: p } as typeof e);
+    const report = runChecker({ ...m, elements }, { only: ['WF-10'] });
+    return report.records.find((r) => r.rule === 'WF-10' && r.element === id)?.message ?? null;
+}
+
+/** The deep model an object belongs to: the DModel at the end of its father chain, or null. */
+function modelOf(id: Id): Id | null {
+    const look = idl();
+    let cur: Id | undefined = id;
+    for (let i = 0; i < 64 && typeof cur === 'string'; i++) {
+        const r: Raw | undefined = look[cur];
+        if (!r) return null;
+        if (r.className === 'DModel') return cur;
+        cur = pointerOf(r.father);
+    }
+    return null;
+}
+
+/**
+ * Stores start, end, depth (null clears that slot), in one call: one undo entry. Returns null when stored, else the
+ * reason nothing was written: BUSY_MESSAGE while an MLM operation runs, WF-10's text above the bound of a typed
+ * element (`potencyRefusal`, decision 0015), or a note that the id is no element with a potency.
+ */
+export function setPotency(id: Id, p: StoredPotency): string | null {
+    if (busy()) return BUSY_MESSAGE;
     const slots = [slotOf(id, 'start'), slotOf(id, 'end'), slotOf(id, 'depth')];
-    if (slots.some((s) => !s)) return;
+    const modelId = slots.some((s) => !s) ? null : modelOf(id);
+    if (modelId == null) return `'${id}' is not an element with a potency.`;
+    const refusal = potencyRefusal(deepNow(modelId), id, p);
+    if (refusal != null) return refusal;
     writeAttr(slots[0], p.start);
     writeAttr(slots[1], p.end);
     writeAttr(slots[2], p.depth);
+    return null;
 }
 
 /** Stores the string exactly (D2); null clears the value. */
