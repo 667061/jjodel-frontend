@@ -5,6 +5,8 @@
  * here because the core has no clock. The Problems section shows it as "Checked in <n> ms", which is the NFR-6
  * measurement; nothing is logged to the console (review S6-M4 F2, Elias: upstream CLAUDE.md §2 forbids committed
  * console.log). Records are not stored: they are a function of the model.
+ * The result has no `running` flag, although architecture §5.4 lists one (review S6-M4 F3, Elias): the check runs
+ * synchronously, so a flag set and cleared in the same callback was never seen as true.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
@@ -15,22 +17,19 @@ import type { CheckReport } from '../../model/mlm/checker/records';
 import type { Id } from '../../model/mlm/types';
 import { deepModelSignature, readDeepModel } from './shell/deepModelReader';
 
-export function useMlmCheck(modelId: Id, opts?: { debounceMs?: number }): { report: CheckReport | null; running: boolean; lastMs: number | null; checkNow: () => void } {
+export function useMlmCheck(modelId: Id, opts?: { debounceMs?: number }): { report: CheckReport | null; lastMs: number | null; checkNow: () => void } {
     const debounceMs = opts?.debounceMs ?? 500;
     const signature = useSelector((state: DState) => deepModelSignature(state, modelId));
     const [report, setReport] = useState<CheckReport | null>(null);
-    const [running, setRunning] = useState(false);
     const [lastMs, setLastMs] = useState<number | null>(null);
     const first = useRef(true);
 
     const checkNow = useCallback(() => {
-        setRunning(true);
         const t0 = performance.now();
         const r = runChecker(readDeepModel(store.getState() as DState, modelId));
         const ms = Math.round(performance.now() - t0);
         setReport(r);
         setLastMs(ms);
-        setRunning(false);
     }, [modelId]);
 
     useEffect(() => {
@@ -40,7 +39,7 @@ export function useMlmCheck(modelId: Id, opts?: { debounceMs?: number }): { repo
         return () => clearTimeout(t);
     }, [signature, checkNow, debounceMs]);
 
-    return { report, running, lastMs, checkNow };
+    return { report, lastMs, checkNow };
 }
 
 export default useMlmCheck;
