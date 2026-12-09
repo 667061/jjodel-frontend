@@ -998,6 +998,29 @@ async function task22(page: Page): Promise<void> {
         return [ok && /^Checked in \d+ ms$/.test(v.time), JSON.stringify({ checks: `${n0} -> ${v.checks}`, time: v.time })];
     });
 
+    await step('T22 review F11: two changes less than 400 ms apart give exactly one check run (the 500 ms debounce)', async () => {
+        await page.waitForTimeout(1500);
+        const n0 = (await problems(page)).checks;
+        // A shell write lands in the store a little later: each write is awaited until the deep model's signature
+        // changed, and the second follows the first at once, so the two changes land less than 400 ms apart.
+        const seen = await page.evaluate(async (a: string[]) => {
+            const ed = await import(a[0]);
+            const rd = await import(a[2]);
+            const sig = () => rd.deepModelSignature((window as any).store.getState(), a[3]);
+            const landed = async (prev: string) => { const end = Date.now() + 3000; while (sig() === prev && Date.now() < end) await new Promise((r) => setTimeout(r, 5)); return sig() !== prev ? Date.now() : null; };
+            const s0 = sig();
+            ed.setValue(a[1], '921.0');
+            const t1 = await landed(s0);
+            const s1 = sig();
+            ed.setValue(a[1], '920.0');
+            const t2 = await landed(s1);
+            return { t1: t1 != null, t2: t2 != null, gapMs: t1 != null && t2 != null ? t2 - t1 : null };
+        }, [ED, need('RocketA1XL.weight'), RD, need('deep')]);
+        await page.waitForTimeout(1500);
+        const n1 = (await problems(page)).checks;
+        return [seen.gapMs != null && seen.gapMs < 400 && n1 - n0 === 1, JSON.stringify({ seen, checks: `${n0} -> ${n1}` })];
+    });
+
     await step('T22 FR-4.4 E2E: after "+ attribute" adds a second weight to RocketA1XL, WF-17 is listed on RocketA1XL', async () => {
         await selectClabject(page, 'RocketA1XL');
         await page.locator(`${SEL} button.mlm-selection__add-attribute`).click({ timeout: 10000 });
