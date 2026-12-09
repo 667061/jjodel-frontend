@@ -5,7 +5,8 @@
  * The column reads the deep model once per change of its signature and passes it to the sections, so every section
  * sees the same model. It holds the open form (Instantiate or "+ attribute", Task 21), shown in the Selection section:
  * the palette, the section's buttons and the node menu (through `request`, from MlmTab) open it; it closes when
- * another clabject is selected. The bottom-left corner of the column (8 px in, 8 px up) stays empty padding: the smokes click
+ * another clabject is selected. The live check (`useMlmCheck`, Task 22) runs while the column is mounted and feeds the
+ * Problems section. The bottom-left corner of the column (8 px in, 8 px up) stays empty padding: the smokes click
  * there to close menus and to arm Undo. Styling: existing classes and plain layout only (rule 28: no CSS variables in
  * component files).
  */
@@ -17,9 +18,11 @@ import type { Id } from '../../model/mlm/types';
 import { deepModelSignature, readDeepModel } from './shell/deepModelReader';
 import { selectOnCanvas } from './mlmHostHooks';
 import { useMlmSelection } from './useMlmSelection';
+import { useMlmCheck } from './useMlmCheck';
 import { LevelsSection } from './sections/LevelsSection';
 import { InstantiateForm } from './sections/InstantiateForm';
 import { AddAttributeForm, SelectionSection } from './sections/SelectionSection';
+import { ProblemsSection } from './sections/ProblemsSection';
 
 export const MLM_COLUMN_SECTIONS = ['Levels', 'Selection', 'Problems'] as const;
 
@@ -37,6 +40,7 @@ export function MlmColumn({ modelid, request }: MlmColumnProps): JSX.Element {
     // The signature changes with every change the deep model sees; the model is read again only then.
     const m = useMemo(() => readDeepModel(store.getState() as DState, modelid), [signature, modelid]);
     const sel = useMlmSelection(modelid);
+    const check = useMlmCheck(modelid);
     const [form, setForm] = useState<MlmFormRequest | null>(null);
     const [note, setNote] = useState<string | null>(null);
     const open = (r: MlmFormRequest) => {
@@ -58,7 +62,8 @@ export function MlmColumn({ modelid, request }: MlmColumnProps): JSX.Element {
         Selection: <SelectionSection m={m} clabjectId={sel.clabjectId} fieldId={sel.fieldId} selectField={sel.selectField}
             onInstantiate={(id) => open({ kind: 'instantiate', clabjectId: id })} onAddAttribute={(id) => open({ kind: 'addAttribute', clabjectId: id })}
             form={formEl} note={note} />,
-        Problems: null,
+        Problems: <ProblemsSection m={m} report={check.report} lastMs={check.lastMs} checkNow={check.checkNow}
+            onSelectElement={(id) => selectOnCanvas(modelid, id)} onSelectField={sel.selectField} />,
     };
     return (
         <aside className="mlm-column" data-modelid={modelid}

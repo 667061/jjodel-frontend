@@ -798,9 +798,175 @@ async function task21(page: Page): Promise<void> {
 }
 
 
+// ---------------------------------------------------------------- Task 22: live check and Problems section
+
+const PROB = `${COL} [data-section="Problems"]`;
+
+/** The Problems section as the user sees it. */
+async function problems(page: Page): Promise<{ summary: string; records: { rule: string; element: string; severity: string; text: string }[]; evaluated: string; time: string; checks: number }> {
+    return page.evaluate((sel: string) => {
+        const root = document.querySelector(sel);
+        const t = (e: Element | null | undefined) => (e?.textContent ?? '').replace(/\s+/g, ' ').trim();
+        return {
+            summary: t(root?.querySelector('.mlm-problems__summary')),
+            records: [...(root?.querySelectorAll('.mlm-problems__record') ?? [])].map((e) => ({
+                rule: e.getAttribute('data-rule') ?? '', element: e.getAttribute('data-element') ?? '',
+                severity: e.closest('.mlm-problems__group')?.getAttribute('data-severity') ?? '', text: t(e),
+            })),
+            evaluated: t(root?.querySelector('.mlm-problems__evaluated')),
+            time: t(root?.querySelector('.mlm-problems__time')),
+            checks: Number(root?.querySelector('.mlm-problems')?.getAttribute('data-checks') ?? '-1'),
+        };
+    }, PROB);
+}
+
+const EVALUATED = `Evaluated: ${Array.from({ length: 18 }, (_, i) => `WF-${i + 1}`).join(', ')}`;
+
+/** The DOM signature of a node (tag and class of every element down to depth 3), as T2.3 compared them (FR-9.3). */
+async function nodeSignature(page: Page, elementId: string): Promise<string | null> {
+    const sel = await nodeOf(page, elementId);
+    return page.evaluate((s: string) => {
+        const root = document.querySelector(s);
+        if (!root) return null;
+        const sig = (e: Element, d: number): string => `${e.tagName}.${[...e.classList].filter((c) => !/selected|ir-view-|^is-/.test(c)).sort().join('.')}`
+            + (d < 3 ? `[${[...e.children].slice(0, 1).map((c) => sig(c, d + 1)).join(',')}]` : '');
+        return sig(root, 0);
+    }, sel);
+}
+
+async function nodeText(page: Page, elementId: string): Promise<string> {
+    const sel = await nodeOf(page, elementId);
+    if (!(await page.locator(sel).count())) return '';
+    return ((await page.locator(sel).first().innerText()) ?? '').replace(/\s+/g, ' ').trim();
+}
+
+async function task22(page: Page): Promise<void> {
+    const logged: string[] = [];
+    page.on('console', (msg) => { const s = msg.text(); if (s.startsWith('[mlm-check]')) logged.push(s); });
+
+    if (!(await step('T22 setup: a new MLM project with BC1 plus Customer built through the shell (RocketA1XL.weight without a value); Auto layout', async () => {
+        const [ok, d] = await openProjectWithDeep(page, `S6_T22_${Date.now()}`);
+        if (!ok) return [false, d];
+        const r = await buildBc1(page);
+        await relayout(page);
+        return r;
+    }))) return;
+
+    await step('T22 FR-9.1 Frame134123\'s node text contains "Frame134123", "RocketA1XL" and "serialNumber : EString = s134123"', async () => {
+        const t = await nodeText(page, need('Frame134123'));
+        return [t.includes('Frame134123') && t.includes('RocketA1XL') && t.includes('serialNumber : EString = s134123'), t];
+    });
+
+    await step('T22 FR-9.2 Bicycle\'s node shows its potency 1 - 1 - 3 and the row "regularSalesPrice : EDouble 1 - 1 - 2", and no ": " type in its header', async () => {
+        const t = await nodeText(page, need('Bicycle'));
+        return [t.startsWith('Bicycle') && t.includes('1 - 1 - 3') && t.includes('regularSalesPrice : EDouble 1 - 1 - 2') && !t.startsWith('Bicycle :'), t];
+    });
+
+    await step('T22 FR-9.3 all nine clabject nodes (BC1\'s eight and Customer) share one DOM signature', async () => {
+        const names = ['Bicycle', 'Component', 'Customer', 'RacingBike', 'RacingFrame', 'ChallengerA2XL', 'RocketA1XL', 'Bike134123', 'Frame134123'];
+        const sigs = await Promise.all(names.map((n) => nodeSignature(page, need(n))));
+        return [sigs.every((s) => !!s) && new Set(sigs).size === 1, JSON.stringify({ distinct: [...new Set(sigs)] })];
+    });
+
+    await step('T22 Problems on BC1 without weight\'s value: "0 errors, 5 warnings", all WF-12, including "Slot \'RocketA1XL.weight\' has no value."', async () => {
+        const ok = await waitUntil(page, (sel: string) => (document.querySelector(`${sel} .mlm-problems__summary`)?.textContent ?? '').trim() === '0 errors, 5 warnings', PROB, 10000);
+        const v = await problems(page);
+        return [ok && v.records.length === 5 && v.records.every((r) => r.rule === 'WF-12' && r.severity === 'warning') && v.records.some((r) => r.text.includes("Slot 'RocketA1XL.weight' has no value.")), JSON.stringify(v)];
+    });
+
+    await step('T22 FR-7.1 live check: after 920.0 is entered in weight (Enter), Problems shows "0 errors, 4 warnings" without "Check now", within about one second, and the weight record is gone', async () => {
+        await selectClabject(page, 'RocketA1XL');
+        const n0 = (await problems(page)).checks;
+        await page.locator(valueOf('weight')).fill('920.0');
+        const t0 = Date.now();
+        await page.locator(valueOf('weight')).press('Enter');
+        const ok = await waitUntil(page, (sel: string) => (document.querySelector(`${sel} .mlm-problems__summary`)?.textContent ?? '').trim() === '0 errors, 4 warnings', PROB, 5000);
+        const ms = Date.now() - t0;
+        const v = await problems(page);
+        return [ok && ms <= 1500 && !v.records.some((r) => r.text.includes("'RocketA1XL.weight'")) && v.checks > n0, JSON.stringify({ ms, summary: v.summary, checks: `${n0} -> ${v.checks}` })];
+    });
+
+    await step('T22 FR-8.4 E2E: the footer lists WF-1 ... WF-18 as evaluated', async () => {
+        const v = await problems(page);
+        return [v.evaluated === EVALUATED, v.evaluated];
+    });
+
+    await step('T22 FR-8.7 BC1: the four warnings include "Slot \'RocketA1XL.material\' has no value."; a click on it selects RocketA1XL\'s node on the canvas and opens material in the Selection section', async () => {
+        await clickPane(page);
+        await waitUntil(page, (sel: string) => (document.querySelector(`${sel} .mlm-selection__header`)?.textContent ?? '').trim() === '' || !document.querySelector(`${sel} .mlm-selection__header`), SEL, 5000);
+        const rec = `${PROB} .mlm-problems__record[data-element="${need('RocketA1XL.material')}"]`;
+        const listed = (await page.locator(rec).count()) === 1 && (await textOf(page, rec)).includes("Slot 'RocketA1XL.material' has no value.");
+        await page.locator(rec).first().click({ timeout: 10000 });
+        const vid = (await nodeOf(page, need('RocketA1XL'))).match(/data-id="([^"]+)"/)?.[1] ?? '';
+        const selected = await waitUntil(page, (a: { tab: string; vid: string }) => {
+            const sel = [...document.querySelectorAll(`${a.tab} .react-flow__node.selected`)].map((e) => e.getAttribute('data-id'));
+            return sel.length === 1 && sel[0] === a.vid;
+        }, { tab: TAB, vid }, 5000);
+        const opened = await waitUntil(page, (sel: string) => document.querySelector(`${sel} .mlm-field[data-name="material"]`)?.getAttribute('data-open') === 'true', SEL, 5000);
+        const header = (await inspector(page)).header;
+        return [listed && selected && opened && header === 'RocketA1XL : RacingFrame', JSON.stringify({ listed, selected, opened, header })];
+    });
+
+    await step('T22 "Check now" runs the check at once (the run count grows, the time is shown)', async () => {
+        const n0 = (await problems(page)).checks;
+        await page.locator(`${PROB} button.mlm-problems__check-now`).click();
+        const ok = await waitUntil(page, (a: { sel: string; n0: number }) => Number(document.querySelector(a.sel)?.getAttribute('data-checks') ?? '-1') > a.n0, { sel: `${PROB} .mlm-problems`, n0 }, 2000);
+        const v = await problems(page);
+        return [ok && /^Checked in \d+ ms$/.test(v.time), JSON.stringify({ checks: `${n0} -> ${v.checks}`, time: v.time })];
+    });
+
+    await step('T22 FR-4.4 E2E: after "+ attribute" adds a second weight to RocketA1XL, WF-17 is listed on RocketA1XL', async () => {
+        await selectClabject(page, 'RocketA1XL');
+        await page.locator(`${SEL} button.mlm-selection__add-attribute`).click({ timeout: 10000 });
+        const form = `${SEL} .mlm-add-attribute`;
+        await page.locator(`${form} input.mlm-add-attribute__name`).fill('weight');
+        await page.locator(`${form} select.mlm-add-attribute__type`).selectOption({ label: 'EDouble' });
+        await page.locator(`${form} button.mlm-add-attribute__submit`).click();
+        await mlmIdle(page);
+        const ok = await waitUntil(page, (a: { sel: string; el: string }) => !!document.querySelector(`${a.sel} .mlm-problems__record[data-rule="WF-17"][data-element="${a.el}"]`), { sel: PROB, el: need('RocketA1XL') }, 5000);
+        return [ok, JSON.stringify((await problems(page)).records.filter((r) => r.rule === 'WF-17'))];
+    });
+
+    await step('T22 NFR-2.1 sample: RacingBike potency 2 1 1 is stored and WF-9 is listed; save and reload succeed, and the same records come back', async () => {
+        await selectClabject(page, 'RacingBike');
+        await typePotency(page, '2', '1', '1');
+        const listed = await waitUntil(page, (a: { sel: string; el: string }) => !!document.querySelector(`${a.sel} .mlm-problems__record[data-rule="WF-9"][data-element="${a.el}"]`), { sel: PROB, el: need('RacingBike') }, 5000);
+        const before = (await problems(page)).records.map((r) => `${r.rule}|${r.element}|${r.text}`).sort();
+        const saved = await page.evaluate(async () => {
+            const w = window as any;
+            const mod = await import('/src/api/persistance/projects.ts');
+            await (mod as any).ProjectsApi.save(w.LProject.getProject(), { silent: true });
+            return true;
+        }).catch((e) => String(e));
+        await page.waitForTimeout(1500);
+        await page.goto(`${URL}/#/allProjects`, { waitUntil: 'domcontentloaded', timeout: 300000 });
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: 300000 });
+        await page.locator('button', { hasText: 'New Project' }).first().waitFor({ state: 'visible', timeout: 300000 });
+        await page.goto(`${URL}/#/project?id=${need('pid')}`, { waitUntil: 'domcontentloaded', timeout: 300000 });
+        await waitUntil(page, (id: string) => (window as any).LProject?.getProject?.()?.id === id && !!(window as any).store?.getState?.().idlookup?.[id], need('pid'));
+        await page.waitForTimeout(2000);
+        // A reopened project shows no model tab: open the deep model (open2 opens it in the MLM tab).
+        await page.evaluate(async (deep: string) => {
+            const w = window as any;
+            const D = w.defaultContext?.DockManager ?? (await import('/src/components/abstract/DockManager.tsx')).default;
+            await D.open2(w.LPointerTargetable.fromPointer(deep));
+        }, need('deep'));
+        const reopened = await waitUntil(page, (sel: string) => document.querySelectorAll(`${sel} .mlm-problems__record`).length > 0, PROB, WAIT_MS);
+        await page.waitForTimeout(1500);
+        const after = (await problems(page)).records.map((r) => `${r.rule}|${r.element}|${r.text}`).sort();
+        return [listed && saved === true && reopened && eq(before, after), JSON.stringify({ listed, saved, reopened, same: eq(before, after), n: before.length })];
+    });
+
+    await step('T22 NFR-6: lastMs of the live check is logged (console "[mlm-check] lastMs=<n> ...")', async () => {
+        const ms = logged.map((s) => Number(/lastMs=(\d+(?:\.\d+)?)/.exec(s)?.[1] ?? 'NaN')).filter((x) => Number.isFinite(x));
+        return [ms.length > 0, JSON.stringify({ runs: ms.length, lastMs: ms.slice(-5) })];
+    });
+}
+
+
 async function main(): Promise<number> {
     const only = process.env.S6_ONLY ? process.env.S6_ONLY.split(',').map((x) => x.trim()) : null;
-    const parts: [string, (p: Page) => Promise<void>][] = [['20', task20], ['21', task21]];
+    const parts: [string, (p: Page) => Promise<void>][] = [['20', task20], ['21', task21], ['22', task22]];
     const { browser, page } = await launch();
     try {
         for (const [name, run] of parts) {
