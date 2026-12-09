@@ -967,9 +967,16 @@ async function task22(page: Page): Promise<void> {
         return [listed && saved === true && reopened && eq(before, after), JSON.stringify({ listed, saved, reopened, same: eq(before, after), n: before.length })];
     });
 
-    await step('T22 NFR-6: lastMs of the live check is logged (console "[mlm-check] lastMs=<n> ...")', async () => {
-        const ms = logged.map((s) => Number(/lastMs=(\d+(?:\.\d+)?)/.exec(s)?.[1] ?? 'NaN')).filter((x) => Number.isFinite(x));
-        return [ms.length > 0, JSON.stringify({ runs: ms.length, lastMs: ms.slice(-5) })];
+    await step('T22 NFR-6 (review F2): each run shows lastMs as "Checked in <n> ms" (five "Check now" samples), and the check logs nothing to the console', async () => {
+        const samples: number[] = [];
+        for (let i = 0; i < 5; i++) {
+            const n0 = (await problems(page)).checks;
+            await page.locator(`${PROB} button.mlm-problems__check-now`).click();
+            await waitUntil(page, (a: { sel: string; n0: number }) => Number(document.querySelector(a.sel)?.getAttribute('data-checks') ?? '-1') > a.n0, { sel: `${PROB} .mlm-problems`, n0 }, 2000);
+            const t = /^Checked in (\d+) ms$/.exec((await problems(page)).time);
+            if (t) samples.push(Number(t[1]));
+        }
+        return [samples.length === 5 && logged.length === 0, JSON.stringify({ lastMs: samples, consoleLines: logged.length })];
     });
 }
 

@@ -2,8 +2,9 @@
  * The live MLM check (thesis plan Task 22; architecture §5.4; FR-8.4, FR-8.7, NFR-6): reader -> `runChecker`, run once
  * when the tab mounts and again `debounceMs` (500 ms) after the last change of the deep model's signature, as
  * `useConformance` does; `checkNow` runs at once. `lastMs` is the time of the last run (reader and checker), measured
- * here because the core has no clock, and logged as `[mlm-check] lastMs=<n> records=<n>` for NFR-6 (§5.4 asks for the
- * log; it is a measurement, not debug output). Records are not stored: they are a function of the model.
+ * here because the core has no clock. The Problems section shows it as "Checked in <n> ms", which is the NFR-6
+ * measurement; nothing is logged to the console (review S6-M4 F2, Elias: upstream CLAUDE.md §2 forbids committed
+ * console.log). Records are not stored: they are a function of the model.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
@@ -30,7 +31,6 @@ export function useMlmCheck(modelId: Id, opts?: { debounceMs?: number }): { repo
         setReport(r);
         setLastMs(ms);
         setRunning(false);
-        console.log(`[mlm-check] lastMs=${ms} records=${r.records.length}`);
     }, [modelId]);
 
     useEffect(() => {
