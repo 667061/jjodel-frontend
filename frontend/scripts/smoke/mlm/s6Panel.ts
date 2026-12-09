@@ -637,13 +637,17 @@ async function task21(page: Page): Promise<void> {
         return [trimmed === '700.5' && t?.value === null, JSON.stringify({ trimmed, cleared: t?.value })];
     });
 
-    await step('T21 FR-7.3 material is a select of exactly steel, aluminum, carbon (plus the empty choice), no free text; choosing carbon stores "carbon"', async () => {
+    await step('T21 FR-7.3 material is a select of exactly steel, aluminum, carbon (plus the empty choice), no free text; choosing carbon stores "carbon" and its WF-12 record leaves the Problems list (review F8)', async () => {
+        const rec = `${COL} [data-section="Problems"] .mlm-problems__record[data-rule="WF-12"][data-element="${need('RocketA1XL.material')}"]`;
+        const listed = await waitUntil(page, (sel: string) => !!document.querySelector(sel), rec, 5000);
         const info = await page.locator(valueOf('material')).evaluate((e) => ({
             tag: e.tagName, options: [...((e as HTMLSelectElement).options ?? [])].map((o) => o.value),
         }));
         await page.locator(valueOf('material')).selectOption('carbon');
         const { els, ok } = await readUntil(page, (x) => x[need('RocketA1XL.material')]?.value === 'carbon', 10000);
-        return [info.tag === 'SELECT' && eq(info.options, ['', 'steel', 'aluminum', 'carbon']) && ok, JSON.stringify({ info, value: els[need('RocketA1XL.material')]?.value ?? null })];
+        const gone = await waitUntil(page, (sel: string) => !document.querySelector(sel), rec, 5000);
+        return [info.tag === 'SELECT' && eq(info.options, ['', 'steel', 'aluminum', 'carbon']) && ok && listed && gone,
+            JSON.stringify({ info, value: els[need('RocketA1XL.material')]?.value ?? null, listed, gone })];
     });
 
     await step('T21 FR-5.4 E2E: RocketA1XL potency 1 1 2 is refused with WF-10\'s text and the stored triple stays (1, 1, 1); 1 1 0 is stored; then 1 1 1 is stored', async () => {
