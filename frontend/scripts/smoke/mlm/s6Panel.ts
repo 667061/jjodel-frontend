@@ -911,7 +911,18 @@ async function nodeText(page: Page, elementId: string): Promise<string> {
     return ((await page.locator(sel).first().innerText()) ?? '').replace(/\s+/g, ' ').trim();
 }
 
+/** A node's header: its text (whitespace collapsed) up to its potency ("1 - 1 - 0"), which follows the header. The
+ *  header's name, ':' and types are separate inline elements, so the node's first text line holds the name only. */
+async function nodeHeader(page: Page, elementId: string): Promise<string> {
+    return (await nodeText(page, elementId)).split(/ (?=-?\d+ - (?:-?\d+|\*) - )/)[0] ?? '';
+}
+
+/** The FR-9.1 predicate on Frame134123's node: its header and its text. */
+const frame134123Shown = (header: string, text: string) => header === 'Frame134123 : RocketA1XL' && text.includes('serialNumber : EString = s134123');
+
 async function task22(page: Page): Promise<void> {
+    control('negative control (P12, review F10): the FR-9.1 predicate accepts the header "Frame134123 : Clabject" when RocketA1XL appears elsewhere in the node',
+        frame134123Shown('Frame134123 : Clabject', 'Frame134123 : Clabject 0 - 0 - 0 serialNumber : EString = s134123 type RocketA1XL'));
     const logged: string[] = [];
     page.on('console', (msg) => { const s = msg.text(); if (s.startsWith('[mlm-check]')) logged.push(s); });
 
@@ -923,9 +934,10 @@ async function task22(page: Page): Promise<void> {
         return r;
     }))) return;
 
-    await step('T22 FR-9.1 Frame134123\'s node text contains "Frame134123", "RocketA1XL" and "serialNumber : EString = s134123"', async () => {
+    await step('T22 FR-9.1 Frame134123\'s node header is "Frame134123 : RocketA1XL" (review F10) and its text contains "serialNumber : EString = s134123"', async () => {
         const t = await nodeText(page, need('Frame134123'));
-        return [t.includes('Frame134123') && t.includes('RocketA1XL') && t.includes('serialNumber : EString = s134123'), t];
+        const h = await nodeHeader(page, need('Frame134123'));
+        return [frame134123Shown(h, t), JSON.stringify({ header: h, text: t })];
     });
 
     await step('T22 FR-9.2 Bicycle\'s node shows its potency 1 - 1 - 3 and the row "regularSalesPrice : EDouble 1 - 1 - 2", and no ": " type in its header', async () => {
