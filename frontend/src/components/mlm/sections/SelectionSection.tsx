@@ -16,7 +16,7 @@ import { effectivePotency, formatPotency } from '../../../model/mlm/potency';
 import type { DeepAttribute, DeepClabject, DeepElement, DeepModel, Id, StoredPotency } from '../../../model/mlm/types';
 import { executeAddAttribute, isExecuting } from '../shell/executor';
 import { rename, setFlag, setPotency } from '../shell/edits';
-import { MLM_STYLE as S, PotencyInputs, potencyFromInputs } from './LevelsSection';
+import { MLM_CLASS as C, MLM_STYLE as S, PotencyInputs, potencyFromInputs } from './LevelsSection';
 import { ValueEditor, dataTypeChoices, useMlmBusy } from './InstantiateForm';
 
 // ---------------------------------------------------------------- helpers
@@ -61,9 +61,9 @@ export function PotencyEditor(props: { elementId: Id; pot: StoredPotency; classN
         <div className={className}>
             <div style={S.row}>
                 <PotencyInputs values={draft} onChange={setDraft} onEnter={commit} onLeave={commit} />
-                <span className="mlm-potency__text" style={{ fontSize: 11, color: '#57606a' }}>{formatPotency(pot)}</span>
+                <span className={`mlm-potency__text ${C.note}`} style={{ fontSize: 11 }}>{formatPotency(pot)}</span>
             </div>
-            {refusal && <div className="mlm-potency__refusal" style={S.error}>{refusal}</div>}
+            {refusal && <div className={`mlm-potency__refusal ${C.error}`} style={S.error}>{refusal}</div>}
         </div>
     );
 }
@@ -88,14 +88,14 @@ export function AddAttributeForm(props: { modelId: Id; m: DeepModel; clabjectId:
         else setMessage(r.message);
     };
     return (
-        <div className="mlm-add-attribute" style={S.form}>
+        <div className={`mlm-add-attribute ${C.form}`} style={S.form}>
             <div style={{ fontSize: 12, fontWeight: 600 }}>Add attribute to {m.elements.get(clabjectId)?.name ?? clabjectId}</div>
             <input className="mlm-add-attribute__name form-control form-control-sm" placeholder="name" aria-label="name" value={name} onChange={(e) => setName(e.target.value)} />
             <select className="mlm-add-attribute__type form-select form-select-sm" aria-label="data type" style={{ marginTop: 4 }} value={dataType} onChange={(e) => setDataType(e.target.value)}>
                 {choices.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
             <div style={{ ...S.row, fontSize: 12, marginTop: 4 }}>potency <PotencyInputs values={pot} onChange={setPot} /></div>
-            {message && <div className="mlm-add-attribute__message" style={S.error}>{message}</div>}
+            {message && <div className={`mlm-add-attribute__message ${C.error}`} style={S.error}>{message}</div>}
             <div style={{ ...S.row, marginTop: 4 }}>
                 <button type="button" className="mlm-add-attribute__submit btn btn-sm btn-primary" disabled={busy} onClick={submit}>Add</button>
                 <button type="button" className="btn btn-sm btn-outline-secondary" onClick={onClose}>Cancel</button>
@@ -142,10 +142,10 @@ function FieldRow(props: { m: DeepModel; f: DeepElement; open: boolean; depth: n
     const { m, f, open, depth, onToggle } = props;
     const attr = f.cls === 'Attribute' ? (f as DeepAttribute) : null;
     return (
-        <div className="mlm-field" data-name={f.name} data-id={f.id} data-open={open ? 'true' : 'false'} style={{ borderTop: '1px solid #eaeef2', padding: '4px 0' }}>
+        <div className={`mlm-field ${C.rule}`} data-name={f.name} data-id={f.id} data-open={open ? 'true' : 'false'} style={{ padding: '4px 0' }}>
             <div style={{ ...S.row, justifyContent: 'space-between' }}>
                 <button type="button" className="mlm-field__label btn btn-sm btn-link" style={{ padding: 0, textAlign: 'left', fontSize: 12 }} onClick={onToggle}>
-                    {f.name} : {dataTypeName(f, m)}{' '}<span style={{ color: '#57606a' }}>{formatPotency(f.pot)}</span>
+                    {f.name} : {dataTypeName(f, m)}{' '}<span className={C.note}>{formatPotency(f.pot)}</span>
                 </button>
             </div>
             {attr && depth === 0 && <ValueEditor attributeId={attr.id} dataType={attr.dataType} value={attr.value} />}
@@ -159,7 +159,7 @@ export function SelectionSection({ m, clabjectId, fieldId, selectField, onInstan
     const busy = useMlmBusy();
     const c = clabjectId != null ? m.elements.get(clabjectId) : undefined;
     if (!c || c.cls !== 'Clabject') {
-        return <div className="mlm-selection" style={{ fontSize: 12, color: '#57606a' }}>Select a clabject on the canvas.{form}</div>;
+        return <div className={`mlm-selection ${C.note}`} style={{ fontSize: 12 }}>Select a clabject on the canvas.{form}</div>;
     }
     const cl = c as DeepClabject;
     const typeNames = cl.types.map((t) => m.elements.get(t)?.name ?? t);
@@ -182,7 +182,7 @@ export function SelectionSection({ m, clabjectId, fieldId, selectField, onInstan
                 <button type="button" className="mlm-selection__instantiate btn btn-sm btn-outline-secondary" disabled={busy} onClick={() => onInstantiate(cl.id)}>Instantiate…</button>
                 <button type="button" className="mlm-selection__add-attribute btn btn-sm btn-outline-secondary" disabled={busy} onClick={() => onAddAttribute(cl.id)}>+ attribute</button>
             </div>
-            {note && <div className="mlm-selection__note" style={{ marginTop: 4, color: '#57606a' }}>{note}</div>}
+            {note && <div className={`mlm-selection__note ${C.note}`} style={{ marginTop: 4 }}>{note}</div>}
             {form}
         </div>
     );

@@ -602,6 +602,13 @@ async function task21(page: Page): Promise<void> {
         return [ok, JSON.stringify(v)];
     });
 
+    await step('T21 review F12: no element inside the MLM column\'s sections carries an inline colour (they use Bootstrap\'s text-muted, text-danger, text-warning-emphasis, border and border-top)', async () => {
+        const found = await page.evaluate((sel: string) => [...document.querySelectorAll(`${sel} .mlm-column__scroll *`)]
+            .map((e) => { const s = (e as HTMLElement).style; return s && [s.color, s.borderColor, s.borderTopColor, s.backgroundColor, s.background].some((x) => !!x) ? `${e.className}: ${s.cssText}` : null; })
+            .filter((x): x is string => !!x), COL);
+        return [found.length === 0, JSON.stringify({ n: found.length, first: found.slice(0, 4) })];
+    });
+
     await step('T21 FR-7.1 type 920.0 in weight and press Enter: "920.0" is stored', async () => {
         await page.locator(valueOf('weight')).fill('920.0');
         await page.locator(valueOf('weight')).press('Enter');

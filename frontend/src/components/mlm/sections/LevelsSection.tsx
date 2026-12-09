@@ -46,11 +46,15 @@ export function literalsFromText(text: string): string[] {
 const S = {
     row: { display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' } as React.CSSProperties,
     potInput: { width: 40, padding: '0 4px' } as React.CSSProperties,
-    note: { fontSize: 12, color: '#57606a', margin: '4px 0' } as React.CSSProperties,
-    error: { fontSize: 12, color: '#cf222e', margin: '4px 0' } as React.CSSProperties,
-    form: { border: '1px solid #d0d7de', borderRadius: 4, padding: 6, margin: '6px 0' } as React.CSSProperties,
+    note: { fontSize: 12, margin: '4px 0' } as React.CSSProperties,
+    error: { fontSize: 12, margin: '4px 0' } as React.CSSProperties,
+    form: { padding: 6, margin: '6px 0' } as React.CSSProperties,
 };
 export const MLM_STYLE = S;
+/** The colours of the column, as Bootstrap utility classes (no inline colours; review S6-M4 F12): use with MLM_STYLE's
+ *  entries of the same name. */
+export const MLM_CLASS = { note: 'text-muted', error: 'text-danger', warning: 'text-warning-emphasis', form: 'border rounded', rule: 'border-top' } as const;
+const C = MLM_CLASS;
 
 const PARTS = ['start', 'end', 'depth'] as const;
 
@@ -144,13 +148,13 @@ export function LevelsSection({ modelId, m, onCreate }: LevelsSectionProps): JSX
                         {isTop && <button type="button" className="mlm-levels__add-untyped btn btn-sm btn-outline-secondary" onClick={() => setOpen(open === 'untyped' ? null : 'untyped')}>+ untyped clabject</button>}
                         <button type="button" className="mlm-levels__add-enum btn btn-sm btn-outline-secondary" onClick={() => setOpen(open === 'enum' ? null : 'enum')}>+ enumeration</button>
                     </div>
-                    {message && <div className="mlm-levels__message" style={message.error ? S.error : S.note}>{message.text}</div>}
+                    {message && <div className={`mlm-levels__message ${message.error ? C.error : C.note}`} style={message.error ? S.error : S.note}>{message.text}</div>}
                     {open === 'untyped' && isTop && (
-                        <div className="mlm-levels__untyped-form" style={S.form}>
+                        <div className={`mlm-levels__untyped-form ${C.form}`} style={S.form}>
                             <input className="mlm-levels__untyped-name form-control form-control-sm" placeholder="name" aria-label="name"
                                 value={untyped.name} onChange={(e) => setUntyped({ ...untyped, name: e.target.value })} />
                             <div style={{ ...S.row, marginTop: 4 }}>
-                                <span style={S.note}>potency</span>
+                                <span className={C.note} style={S.note}>potency</span>
                                 <PotencyInputs values={untyped.pot} onChange={(pot) => setUntyped({ ...untyped, pot })} onEnter={createUntyped} />
                             </div>
                             <label style={{ ...S.row, fontSize: 12 }}>
@@ -164,7 +168,7 @@ export function LevelsSection({ modelId, m, onCreate }: LevelsSectionProps): JSX
                         </div>
                     )}
                     {open === 'enum' && (
-                        <div className="mlm-levels__enum-form" style={S.form}>
+                        <div className={`mlm-levels__enum-form ${C.form}`} style={S.form}>
                             <input className="mlm-levels__enum-name form-control form-control-sm" placeholder="name" aria-label="enumeration name"
                                 value={enumForm.name} onChange={(e) => setEnumForm({ ...enumForm, name: e.target.value })} />
                             <input className="mlm-levels__enum-literals form-control form-control-sm" placeholder="literals, separated by commas" aria-label="literals"
@@ -178,7 +182,7 @@ export function LevelsSection({ modelId, m, onCreate }: LevelsSectionProps): JSX
                     )}
                     <div className="mlm-levels__palette" style={{ marginTop: 6 }}>
                         <div className="mlm-levels__palette-heading" style={{ fontSize: 12, fontWeight: 600 }}>Create on {level.name}</div>
-                        {palette.length === 0 && <div style={S.note}>No clabject can be instantiated here.</div>}
+                        {palette.length === 0 && <div className={C.note} style={S.note}>No clabject can be instantiated here.</div>}
                         <div style={S.row}>
                             {palette.map((t) => (
                                 <button key={t.typeId} type="button" data-id={t.typeId} className="mlm-levels__type btn btn-sm btn-outline-primary"

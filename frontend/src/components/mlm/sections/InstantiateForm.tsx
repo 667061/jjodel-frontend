@@ -18,7 +18,7 @@ import { checkInstantiable, validTargetLevels } from '../../../model/mlm/validTy
 import { MLM_PRIMITIVES } from '../../../model/mlm/values';
 import { executeInstantiate, isExecuting } from '../shell/executor';
 import { setValue } from '../shell/edits';
-import { MLM_STYLE as S } from './LevelsSection';
+import { MLM_CLASS as C, MLM_STYLE as S } from './LevelsSection';
 
 // ---------------------------------------------------------------- pure helpers
 
@@ -147,10 +147,10 @@ export function InstantiateForm({ modelId, m, typeId, targetLevelId, onClose, on
     };
 
     return (
-        <div className="mlm-instantiate" style={S.form}>
+        <div className={`mlm-instantiate ${C.form}`} style={S.form}>
             <div className="mlm-instantiate__title" style={{ fontSize: 12, fontWeight: 600 }}>Instantiate {typeName}</div>
             {targets.length === 0 ? (
-                <div className="mlm-instantiate__message" style={S.error}>'{typeName}' cannot be instantiated on any level.</div>
+                <div className={`mlm-instantiate__message ${C.error}`} style={S.error}>'{typeName}' cannot be instantiated on any level.</div>
             ) : (
                 <>
                     <label style={{ ...S.row, fontSize: 12 }}>level
@@ -173,7 +173,7 @@ export function InstantiateForm({ modelId, m, typeId, targetLevelId, onClose, on
                             </label>
                         );
                     })}
-                    {message && <div className="mlm-instantiate__message" style={S.error}>{message}</div>}
+                    {message && <div className={`mlm-instantiate__message ${C.error}`} style={S.error}>{message}</div>}
                     <div style={{ ...S.row, marginTop: 4 }}>
                         <button type="button" className="mlm-instantiate__submit btn btn-sm btn-primary" disabled={busy} onClick={submit}>Instantiate</button>
                         <button type="button" className="btn btn-sm btn-outline-secondary" onClick={onClose}>Cancel</button>

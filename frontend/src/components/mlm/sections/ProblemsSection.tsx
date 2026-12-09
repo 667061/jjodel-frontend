@@ -66,22 +66,22 @@ export function ProblemsSection({ m, report, lastMs, checkNow, onSelectElement, 
             <div className="mlm-problems__summary" style={{ fontWeight: 600, marginBottom: 4 }}>{problemsSummary(report)}</div>
             {report && groupBySeverity(report.records).map((g) => (
                 <div key={g.severity} className="mlm-problems__group" data-severity={g.severity} style={{ marginBottom: 4 }}>
-                    <div style={{ color: g.severity === 'error' ? '#cf222e' : '#9a6700', fontWeight: 600 }}>{g.severity === 'error' ? 'Errors' : 'Warnings'}</div>
+                    <div className={g.severity === 'error' ? 'text-danger' : 'text-warning-emphasis'} style={{ fontWeight: 600 }}>{g.severity === 'error' ? 'Errors' : 'Warnings'}</div>
                     {g.records.map((r) => (
                         <button key={`${r.rule}|${r.element}|${r.related.join(',')}`} type="button" className="mlm-problems__record btn btn-sm btn-link"
                             data-rule={r.rule} data-element={r.element} title={r.message}
                             style={{ display: 'block', width: '100%', textAlign: 'left', padding: '2px 0', fontSize: 12, whiteSpace: 'normal' }}
                             onClick={() => pick(r)}>
-                            <span style={{ color: '#57606a' }}>{r.rule}</span>{' '}{r.message}
+                            <span className="text-muted">{r.rule}</span>{' '}{r.message}
                         </button>
                     ))}
                 </div>
             ))}
-            <div className="mlm-problems__footer" style={{ borderTop: '1px solid #eaeef2', paddingTop: 4, marginTop: 4 }}>
-                {report && <div className="mlm-problems__evaluated" style={{ color: '#57606a', margin: '4px 0' }}>{evaluatedText(report)}</div>}
+            <div className="mlm-problems__footer border-top" style={{ paddingTop: 4, marginTop: 4 }}>
+                {report && <div className="mlm-problems__evaluated text-muted" style={{ margin: '4px 0' }}>{evaluatedText(report)}</div>}
                 <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
                     <button type="button" className="mlm-problems__check-now btn btn-sm btn-outline-secondary" onClick={checkNow}>Check now</button>
-                    {lastMs != null && <span className="mlm-problems__time" style={{ color: '#57606a' }}>Checked in {lastMs} ms</span>}
+                    {lastMs != null && <span className="mlm-problems__time text-muted">Checked in {lastMs} ms</span>}
                 </div>
             </div>
         </div>
