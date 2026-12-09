@@ -12,13 +12,13 @@
  * must reject a list with one name more.
  *
  * Expected on the branch head: only PASS lines, `CONTROL ok ...` lines and `SUMMARY pass=<n> fail=0 controls_ok=<n>
- * controls_broken=0`, exit 0. S6_ONLY=20,21,22 runs only those parts.
+ * controls_broken=0`, exit 0. S6_ONLY=20,21,22 runs only those parts; S6_MATCH=<regex> only the matching steps.
  *
  *   PROBE_URL=http://localhost:3075 MLM_BROWSER=msedge \
  *     node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/smoke/mlm/s6Panel.ts
  */
 import type { Page } from '@playwright/test';
-import { URL, WAIT_MS, check, control, launch, summary } from './lib.ts';
+import { URL, WAIT_MS, check, clickPane, control, launch, summary } from './lib.ts';
 
 const EX = '/src/components/mlm/shell/executor.ts';
 const ED = '/src/components/mlm/shell/edits.ts';
@@ -45,7 +45,12 @@ async function waitUntil(page: Page, fn: (arg: any) => boolean, arg: unknown, ti
     return page.waitForFunction(fn, arg, { timeout }).then(() => true, () => false);
 }
 
+/** S6_MATCH=<regex> runs only the steps whose label matches it, plus every setup step (a debugging aid; the gate
+ *  runs without it). */
+const MATCH = process.env.S6_MATCH ? new RegExp(process.env.S6_MATCH) : null;
+
 async function step(label: string, body: () => Promise<[boolean, string]>): Promise<boolean> {
+    if (MATCH && !/ setup/.test(label) && !MATCH.test(label)) return true;
     try {
         const [ok, detail] = await body();
         check(label, ok, detail);
@@ -379,9 +384,423 @@ async function task20(page: Page): Promise<void> {
 
 // ---------------------------------------------------------------- main
 
+// ---------------------------------------------------------------- canvas helpers (as s5Instantiate.ts, Task 19)
+
+const MOD = process.platform === 'darwin' ? 'Meta' : 'Control';
+const SEL = `${COL} [data-section="Selection"]`;
+
+/** The node selector of an element (its DVertex's data-id), or one that matches nothing. */
+async function nodeOf(page: Page, elementId: string): Promise<string> {
+    const vid = await page.evaluate((a: string[]) => {
+        const idl = (window as any).store.getState().idlookup as Record<string, any>;
+        const ids = [...document.querySelectorAll(`${a[0]} .react-flow__node`)].map((e) => e.getAttribute('data-id') ?? '');
+        return ids.find((x) => idl[x]?.className === 'DVertex' && idl[x].model === a[1]) ?? null;
+    }, [TAB, elementId]);
+    return `${TAB} .react-flow__node[data-id="${vid ?? 'no-node-for-' + elementId}"]`;
+}
+
+/** Escape, and a click on the column's empty bottom-left corner when a context menu is still open. */
+async function closeMenus(page: Page): Promise<void> {
+    await page.keyboard.press('Escape');
+    if (await page.locator('.context-menu').count()) {
+        const col = await page.locator(COL).first().boundingBox();
+        if (col) await page.mouse.click(col.x + 4, col.y + col.height - 4);
+    }
+    await waitUntil(page, () => !document.querySelector('.context-menu'), undefined, 3000);
+}
+
+/** The toolbar's Auto layout (a DOM click), so that nodes no longer overlap. */
+async function relayout(page: Page): Promise<void> {
+    await closeMenus(page);
+    const ok = await page.evaluate((tab: string) => {
+        const b = document.querySelector(`${tab} button[title="Auto layout"]`) as HTMLButtonElement | null;
+        if (!b) return false;
+        b.click();
+        return true;
+    }, TAB);
+    if (ok) await page.waitForTimeout(2500);
+}
+
+async function hits(page: Page, sel: string, x: number, y: number): Promise<boolean> {
+    return page.evaluate((a: { sel: string; x: number; y: number }) => !!document.elementFromPoint(a.x, a.y)?.closest(a.sel), { sel, x, y });
+}
+
+/** Pans the canvas with drags on empty pane spots until (x, y) is near the pane's centre; returns the new point. */
+async function panTo(page: Page, x: number, y: number): Promise<{ x: number; y: number }> {
+    for (let i = 0; i < 8; i++) {
+        const pane = await page.locator(`${TAB} .react-flow__pane`).first().boundingBox();
+        if (!pane) throw new Error('no visible canvas pane in the active tab');
+        let dx = pane.x + pane.width / 2 - x, dy = pane.y + pane.height / 2 - y;
+        if (Math.abs(dx) < 30 && Math.abs(dy) < 30) break;
+        let s: { x: number; y: number } | null = null;
+        for (let k = 0; k < 4 && !s; k++) {
+            s = await page.evaluate((a: { t: string; dx: number; dy: number }) => {
+                const p = document.querySelector(`${a.t} .react-flow__pane`) as HTMLElement | null;
+                if (!p) return null;
+                const r = p.getBoundingClientRect();
+                const inside = (u: number, v: number) => u > r.left + 10 && u < r.right - 10 && v > r.top + 10 && v < r.bottom - 10;
+                for (let v = r.top + 15; v < r.bottom - 10; v += 25) {
+                    for (let u = r.left + 15; u < r.right - 10; u += 25) {
+                        if (document.elementFromPoint(u, v) === p && inside(u + a.dx, v + a.dy) && document.elementFromPoint(u + a.dx, v + a.dy) !== null) return { x: u, y: v };
+                    }
+                }
+                return null;
+            }, { t: TAB, dx, dy });
+            if (!s) { dx /= 2; dy /= 2; }
+        }
+        if (!s) break;
+        await page.mouse.move(s.x, s.y);
+        await page.mouse.down();
+        await page.mouse.move(s.x + dx, s.y + dy, { steps: 10 });
+        await page.mouse.up();
+        await page.waitForTimeout(300);
+        x += dx;
+        y += dy;
+    }
+    return { x, y };
+}
+
+/** A point of the node's box that hits the node, panning first if it does not. */
+async function nodePoint(page: Page, id: string, where: (b: { x: number; y: number; width: number; height: number }) => { x: number; y: number }): Promise<{ sel: string; x: number; y: number }> {
+    const sel = await nodeOf(page, id);
+    if (!(await page.locator(sel).count())) throw new Error(`setup missing: no node for ${id}`);
+    let b = await page.locator(sel).first().boundingBox();
+    if (!b) throw new Error(`no node box for ${id}`);
+    let pt = where(b);
+    if (await hits(page, sel, pt.x, pt.y)) return { sel, ...pt };
+    await panTo(page, pt.x, pt.y);
+    b = await page.locator(sel).first().boundingBox();
+    if (!b) throw new Error(`no node box for ${id}`);
+    pt = where(b);
+    if (!(await hits(page, sel, pt.x, pt.y))) throw new Error(`setup missing: the node of ${id} cannot be hit even after panning`);
+    return { sel, ...pt };
+}
+
+/** Selects a node with a real click near its bottom edge. */
+async function pickNode(page: Page, id: string): Promise<void> {
+    if (await page.locator('.context-menu .context-menu__item').count()) await closeMenus(page);
+    const pt = await nodePoint(page, id, (b) => ({ x: b.x + b.width / 2, y: b.y + b.height - 6 }));
+    await page.mouse.click(pt.x, pt.y);
+    await page.waitForTimeout(400);
+}
+
+/** Opens the node's context menu (right click near its header) and returns the item labels with their disabled state. */
+async function nodeMenu(page: Page, id: string): Promise<{ label: string; disabled: boolean }[]> {
+    await closeMenus(page);
+    const pt = await nodePoint(page, id, (b) => ({ x: b.x + 12, y: b.y + 8 }));
+    await page.mouse.click(pt.x, pt.y, { button: 'right' });
+    await waitUntil(page, () => document.querySelectorAll('.context-menu .context-menu__item').length > 0, undefined, 5000);
+    return page.evaluate(() => [...document.querySelectorAll('.context-menu .context-menu__item')].map((e) => ({
+        label: (e.textContent || '').trim(),
+        disabled: (e as HTMLButtonElement).disabled === true || e.getAttribute('aria-disabled') === 'true' || e.classList.contains('disabled') || e.classList.contains('context-menu__item--disabled'),
+    })).filter((x) => x.label));
+}
+
+async function menuChoose(page: Page, label: string): Promise<void> {
+    const ok = await page.evaluate((l: string) => {
+        const it = [...document.querySelectorAll('.context-menu .context-menu__item')].find((e) => (e.textContent || '').trim() === l) as HTMLElement | undefined;
+        if (!it) return false;
+        it.click();
+        return true;
+    }, label);
+    if (!ok) throw new Error(`no menu item ${label}`);
+}
+
+/** The undo-arming flags: statehistory.globalcanundostate and U.userHasInteracted. */
+async function undoFlags(page: Page): Promise<{ globalcanundostate: boolean; userHasInteracted: boolean }> {
+    return page.evaluate(async () => {
+        const st: any = await import('/src/redux/store.tsx');
+        const u: any = await import('/src/common/U.tsx');
+        return { globalcanundostate: st.statehistory?.globalcanundostate === true, userHasInteracted: (u.U ?? u.default)?.userHasInteracted === true };
+    });
+}
+
+/** The current user's undo history length. */
+async function historyLength(page: Page): Promise<number> {
+    return page.evaluate(async () => {
+        const st: any = await import('/src/redux/store.tsx');
+        const j: any = await import('/src/joiner/index.ts');
+        return st.statehistory?.[j.DUser?.current]?.undoable?.length ?? -1;
+    });
+}
+
+/** The records runChecker gives on the current deep model (rule, element name path, message). */
+async function records(page: Page): Promise<{ rule: string; element: string; message: string }[]> {
+    return page.evaluate(async (a: string[]) => {
+        const rd = await import(a[0]);
+        const ck = await import('/src/model/mlm/checker/runChecker.ts');
+        const m = rd.readDeepModel((window as any).store.getState(), a[1]);
+        return ck.runChecker(m).records.map((r: any) => ({ rule: r.rule, element: r.element, message: r.message }));
+    }, [RD, need('deep')]);
+}
+
+// ---------------------------------------------------------------- Task 21: Selection section, forms, potency bound
+
+/** The Selection section as the user sees it. */
+async function inspector(page: Page): Promise<{ header: string; pot: string[]; potText: string; refusal: string; fields: { name: string; label: string }[] }> {
+    return page.evaluate((sel: string) => {
+        const root = document.querySelector(sel);
+        const t = (e: Element | null | undefined) => (e?.textContent ?? '').replace(/\s+/g, ' ').trim();
+        return {
+            header: t(root?.querySelector('.mlm-selection__header')),
+            pot: [...(root?.querySelectorAll('.mlm-selection__potency input[data-part]') ?? [])].map((e) => (e as HTMLInputElement).value),
+            potText: t(root?.querySelector('.mlm-selection__potency .mlm-potency__text')),
+            refusal: t(root?.querySelector('.mlm-selection__potency .mlm-potency__refusal')),
+            fields: [...(root?.querySelectorAll('.mlm-field') ?? [])].map((e) => ({ name: e.getAttribute('data-name') ?? '', label: t(e.querySelector('.mlm-field__label')) })),
+        };
+    }, SEL);
+}
+
+/** Selects a clabject with a real click on its node and waits until the Selection section shows it. */
+async function selectClabject(page: Page, name: string): Promise<boolean> {
+    await pickNode(page, need(name));
+    return waitUntil(page, (a: { sel: string; name: string }) => {
+        const h = (document.querySelector(`${a.sel} .mlm-selection__header`)?.textContent ?? '').trim();
+        return h === a.name || h.startsWith(`${a.name} :`);
+    }, { sel: SEL, name }, 10000);
+}
+
+/** Types into the clabject's potency inputs and commits with Enter. */
+async function typePotency(page: Page, s: string, e: string, d: string): Promise<void> {
+    const base = `${SEL} .mlm-selection__potency`;
+    await page.locator(`${base} input[data-part="start"]`).fill(s);
+    await page.locator(`${base} input[data-part="end"]`).fill(e);
+    await page.locator(`${base} input[data-part="depth"]`).fill(d);
+    await page.locator(`${base} input[data-part="depth"]`).press('Enter');
+    await page.waitForTimeout(600);
+}
+
+/** The value editor of a field row of the Selection section. */
+const valueOf = (name: string) => `${SEL} .mlm-field[data-name="${name}"] .mlm-value`;
+
+async function task21(page: Page): Promise<void> {
+    if (!(await step('T21 setup: a new MLM project with BC1 plus Customer built through the shell; Auto layout', async () => {
+        const [ok, d] = await openProjectWithDeep(page, `S6_T21_${Date.now()}`);
+        if (!ok) return [false, d];
+        const r = await buildBc1(page);
+        await relayout(page);
+        return r;
+    }))) return;
+
+    await step('T21 select RocketA1XL on the canvas: header "RocketA1XL : RacingFrame", potency inputs 1 1 1 and text 1-1-1, six fields with their data types', async () => {
+        const shown = await selectClabject(page, 'RocketA1XL');
+        const v = await inspector(page);
+        const want = ['weight : EDouble', 'serialNumber : EString', 'topTubeLength : EDouble', 'downTubeLength : EDouble', 'seatTubeLength : EDouble', 'material : FrameMaterial'];
+        const labels = v.fields.map((f) => f.label);
+        const ok = shown && v.header === 'RocketA1XL : RacingFrame' && eq(v.pot, ['1', '1', '1']) && v.potText === '1-1-1'
+            && labels.length === 6 && want.every((w, i) => labels[i]?.startsWith(w));
+        return [ok, JSON.stringify(v)];
+    });
+
+    await step('T21 FR-7.1 type 920.0 in weight and press Enter: "920.0" is stored', async () => {
+        await page.locator(valueOf('weight')).fill('920.0');
+        await page.locator(valueOf('weight')).press('Enter');
+        const { els, ok } = await readUntil(page, (x) => x[need('RocketA1XL.weight')]?.value === '920.0', 10000);
+        return [ok, JSON.stringify({ value: els[need('RocketA1XL.weight')]?.value ?? null })];
+    });
+
+    await step('T21 Review Focus 4 typing " 700.5 " in topTubeLength (blur) stores "700.5"; clearing it stores no value (null)', async () => {
+        const tube = () => read(page).then((x) => Object.values(x).find((e) => e.container === need('RocketA1XL') && e.name === 'topTubeLength'));
+        await page.locator(valueOf('topTubeLength')).fill(' 700.5 ');
+        await page.locator(valueOf('topTubeLength')).blur();
+        let t = await tube();
+        for (let i = 0; i < 20 && t?.value !== '700.5'; i++) { await page.waitForTimeout(250); t = await tube(); }
+        const trimmed = t?.value ?? null;
+        await page.locator(valueOf('topTubeLength')).fill('');
+        await page.locator(valueOf('topTubeLength')).press('Enter');
+        t = await tube();
+        for (let i = 0; i < 20 && t?.value != null; i++) { await page.waitForTimeout(250); t = await tube(); }
+        return [trimmed === '700.5' && t?.value === null, JSON.stringify({ trimmed, cleared: t?.value })];
+    });
+
+    await step('T21 FR-7.3 material is a select of exactly steel, aluminum, carbon (plus the empty choice), no free text; choosing carbon stores "carbon"', async () => {
+        const info = await page.locator(valueOf('material')).evaluate((e) => ({
+            tag: e.tagName, options: [...((e as HTMLSelectElement).options ?? [])].map((o) => o.value),
+        }));
+        await page.locator(valueOf('material')).selectOption('carbon');
+        const { els, ok } = await readUntil(page, (x) => x[need('RocketA1XL.material')]?.value === 'carbon', 10000);
+        return [info.tag === 'SELECT' && eq(info.options, ['', 'steel', 'aluminum', 'carbon']) && ok, JSON.stringify({ info, value: els[need('RocketA1XL.material')]?.value ?? null })];
+    });
+
+    await step('T21 FR-5.4 E2E: RocketA1XL potency 1 1 2 is refused with WF-10\'s text and the stored triple stays (1, 1, 1); 1 1 0 is stored; then 1 1 1 is stored', async () => {
+        await selectClabject(page, 'RocketA1XL');
+        const rocket = need('RocketA1XL');
+        await typePotency(page, '1', '1', '2');
+        const want = "'RocketA1XL' has potency 1-1-2, more than its type 'RacingFrame' allows (1-1-1).";
+        const shown = await waitUntil(page, (a: { sel: string; want: string }) => (document.querySelector(`${a.sel} .mlm-selection__potency .mlm-potency__refusal`)?.textContent ?? '').includes(a.want), { sel: SEL, want }, 5000);
+        await page.waitForTimeout(800);
+        const kept = (await read(page))[rocket]?.pot;
+        const afterRefusal = await inspector(page);
+        await typePotency(page, '1', '1', '0');
+        const low = await readUntil(page, (x) => potIs(x[rocket]?.pot, 1, 1, 0), 10000);
+        await typePotency(page, '1', '1', '1');
+        const back = await readUntil(page, (x) => potIs(x[rocket]?.pot, 1, 1, 1), 10000);
+        return [shown && potIs(kept, 1, 1, 1) && eq(afterRefusal.pot, ['1', '1', '1']) && low.ok && back.ok,
+            JSON.stringify({ shown, refusal: afterRefusal.refusal, kept, inputs: afterRefusal.pot, low: low.els[rocket]?.pot, back: back.els[rocket]?.pot })];
+    });
+
+    await step('T21 FR-5.1 E2E: RacingBike potency 2 1 1 is stored (a WF-9 triple is not refused)', async () => {
+        await selectClabject(page, 'RacingBike');
+        await typePotency(page, '2', '1', '1');
+        const { els, ok } = await readUntil(page, (x) => potIs(x[need('RacingBike')]?.pot, 2, 1, 1), 10000);
+        const v = await inspector(page);
+        // Restore, so the rest of the part works on BC1's potency.
+        await typePotency(page, '1', '1', '2');
+        await readUntil(page, (x) => potIs(x[need('RacingBike')]?.pot, 1, 1, 2), 10000);
+        return [ok && v.refusal === '', JSON.stringify({ pot: els[need('RacingBike')]?.pot, refusal: v.refusal })];
+    });
+
+    await step('T21 EBoolean value: ChallengerA2XL.forTallCyclists is a select of exactly (empty), true, false; choosing false stores "false"', async () => {
+        await selectClabject(page, 'ChallengerA2XL');
+        const info = await page.locator(valueOf('forTallCyclists')).evaluate((e) => ({ tag: e.tagName, options: [...((e as HTMLSelectElement).options ?? [])].map((o) => o.value) }));
+        await page.locator(valueOf('forTallCyclists')).selectOption('false');
+        const { els, ok } = await readUntil(page, (x) => Object.values(x).some((e) => e.container === need('ChallengerA2XL') && e.name === 'forTallCyclists' && e.value === 'false'), 10000);
+        return [info.tag === 'SELECT' && eq(info.options, ['', 'true', 'false']) && ok, JSON.stringify({ info, ok, n: Object.keys(els).length })];
+    });
+
+    await step('T21 FR-6.8 E2E: "Instantiate…" in the Selection section of Customer offers O3 as its only target level', async () => {
+        await selectClabject(page, 'Customer');
+        await page.locator(`${SEL} button.mlm-selection__instantiate`).click({ timeout: 10000 });
+        const targets = await page.locator(`${SEL} .mlm-instantiate select.mlm-instantiate__target option`).allTextContents();
+        return [eq(targets.map((x) => x.trim()), ['O3']), JSON.stringify(targets)];
+    });
+
+    await step('T21 FR-6.5 E2E: Instantiate… on RocketA1XL offers only O3; name Frame134123b, value left empty -> Frame134123b with one slot serialNumber and no value, exactly one WF-12 on it; after a pane click, one Ctrl+Z removes both', async () => {
+        await selectClabject(page, 'RocketA1XL');
+        await clickPane(page);
+        await selectClabject(page, 'RocketA1XL');
+        await page.locator(`${SEL} button.mlm-selection__instantiate`).click({ timeout: 10000 });
+        const form = `${SEL} .mlm-instantiate`;
+        const targets = (await page.locator(`${form} select.mlm-instantiate__target option`).allTextContents()).map((x) => x.trim());
+        await page.locator(`${form} input.mlm-instantiate__name`).fill('Frame134123b');
+        const h0 = await historyLength(page);
+        await page.locator(`${form} button.mlm-instantiate__submit`).click();
+        await mlmIdle(page);
+        const made = await readUntil(page, (x) => !!clabjectNamed(x, 'Frame134123b'), 20000);
+        const fb = clabjectNamed(made.els, 'Frame134123b');
+        const slots = (fb?.features ?? []).map((f) => made.els[f]).filter(Boolean);
+        const recs = (await records(page)).filter((r) => r.rule === 'WF-12' && slots.some((s) => s.id === r.element));
+        const ids = fb ? [fb.id, ...(fb.features ?? [])] : [];
+        await page.waitForTimeout(800);
+        const h1 = await historyLength(page);
+        await clickPane(page);
+        await page.keyboard.press(`${MOD}+z`);
+        const goneOk = ids.length > 0 && await waitUntil(page, (xs: string[]) => xs.every((x) => !(window as any).store.getState().idlookup[x]), ids, 20000);
+        const ok = eq(targets, ['O3']) && !!fb && fb.container === need('O3') && eq(fb.types, [need('RocketA1XL')]) && slots.length === 1
+            && slots[0].name === 'serialNumber' && slots[0].value === null && recs.length === 1 && goneOk;
+        return [ok, JSON.stringify({ targets, fb: fb ? { container: fb.container, types: fb.types } : null, slots: slots.map((s) => [s.name, s.value]), wf12: recs.length, hist: `${h0} -> ${h1}`, goneOk })];
+    });
+
+    await step('T21 FR-6.6 E2E: Instantiate… on RocketA1XL, O3, name Frame134123c, serialNumber "s134123" -> the slot holds it and Frame134123c has no record', async () => {
+        await selectClabject(page, 'RocketA1XL');
+        await page.locator(`${SEL} button.mlm-selection__instantiate`).click({ timeout: 10000 });
+        const form = `${SEL} .mlm-instantiate`;
+        await page.locator(`${form} input.mlm-instantiate__name`).fill('Frame134123c');
+        await page.locator(`${form} .mlm-instantiate__value[data-field="serialNumber"]`).fill('s134123');
+        await page.locator(`${form} button.mlm-instantiate__submit`).click();
+        await mlmIdle(page);
+        const made = await readUntil(page, (x) => !!clabjectNamed(x, 'Frame134123c'), 20000);
+        const fc = clabjectNamed(made.els, 'Frame134123c');
+        const slots = (fc?.features ?? []).map((f) => made.els[f]).filter(Boolean);
+        const mine = new Set([fc?.id, ...(fc?.features ?? [])]);
+        const recs = (await records(page)).filter((r) => mine.has(r.element));
+        return [!!fc && slots.length === 1 && slots[0].value === 's134123' && recs.length === 0, JSON.stringify({ slots: slots.map((s) => [s.name, s.value]), recs })];
+    });
+
+    await step('T21 palette: select O2 in Levels and click RacingFrame -> the Instantiate form opens for RacingFrame with O2 preset', async () => {
+        await pickLevel(page, 'O2');
+        await page.locator(`${LEVELS} .mlm-levels__type`, { hasText: 'RacingFrame' }).first().click({ timeout: 10000 });
+        const ok = await waitUntil(page, (sel: string) => !!document.querySelector(`${sel} .mlm-instantiate`), SEL, 10000);
+        const title = await textOf(page, `${SEL} .mlm-instantiate .mlm-instantiate__title`);
+        const target = await page.locator(`${SEL} .mlm-instantiate select.mlm-instantiate__target`).evaluate((e) => (e as HTMLSelectElement).selectedOptions[0]?.textContent?.trim() ?? '').catch(() => '');
+        return [ok && title === 'Instantiate RacingFrame' && target === 'O2', JSON.stringify({ ok, title, target })];
+    });
+
+    await step('T21 node menu: "Instantiate…" on RocketA1XL opens the column\'s Instantiate form for RocketA1XL; "Add attribute…" opens the "+ attribute" form', async () => {
+        const items = await nodeMenu(page, need('RocketA1XL'));
+        await menuChoose(page, 'Instantiate…');
+        const inst = await waitUntil(page, (sel: string) => (document.querySelector(`${sel} .mlm-instantiate .mlm-instantiate__title`)?.textContent ?? '').trim() === 'Instantiate RocketA1XL', SEL, 10000);
+        const header = (await inspector(page)).header;
+        await nodeMenu(page, need('RocketA1XL'));
+        await menuChoose(page, 'Add attribute…');
+        const add = await waitUntil(page, (sel: string) => !!document.querySelector(`${sel} .mlm-add-attribute`), SEL, 10000);
+        return [inst && add && header === 'RocketA1XL : RacingFrame', JSON.stringify({ items: items.map((i) => i.label), inst, add, header })];
+    });
+
+    await step('T21 FR-4.4 E2E: "+ attribute" on RocketA1XL offers the primitives plus FrameMaterial as data types; name weight, EDouble -> a second weight is created', async () => {
+        await selectClabject(page, 'RocketA1XL');
+        if (!(await page.locator(`${SEL} .mlm-add-attribute`).count())) await page.locator(`${SEL} button.mlm-selection__add-attribute`).click({ timeout: 10000 });
+        const form = `${SEL} .mlm-add-attribute`;
+        const types = (await page.locator(`${form} select.mlm-add-attribute__type option`).allTextContents()).map((x) => x.trim());
+        const want = ['EString', 'EBoolean', 'EChar', 'EByte', 'EShort', 'EInt', 'ELong', 'EFloat', 'EDouble', 'EDate', 'FrameMaterial'];
+        await page.locator(`${form} input.mlm-add-attribute__name`).fill('weight');
+        await page.locator(`${form} select.mlm-add-attribute__type`).selectOption({ label: 'EDouble' });
+        await page.locator(`${form} button.mlm-add-attribute__submit`).click();
+        await mlmIdle(page);
+        const { els, ok } = await readUntil(page, (x) => (x[need('RocketA1XL')]?.features ?? []).filter((f) => x[f]?.name === 'weight').length === 2, 20000);
+        return [ok && eq(types, want), JSON.stringify({ types, weights: (els[need('RocketA1XL')]?.features ?? []).filter((f) => els[f]?.name === 'weight').length })];
+    });
+
+    await step('T21 Review Focus 3: while an MLM operation runs (the executor\'s lock held), the form\'s Instantiate button and the node menu\'s "Instantiate…" are disabled; both are enabled again after it', async () => {
+        await selectClabject(page, 'RocketA1XL');
+        await page.locator(`${SEL} button.mlm-selection__instantiate`).click({ timeout: 10000 });
+        const form = `${SEL} .mlm-instantiate`;
+        await page.locator(`${form} input.mlm-instantiate__name`).fill('Frame134123d');
+        // An operation that holds the executor's lock (the lock every Instantiate takes) until released below, so the
+        // check does not race a fast Instantiate.
+        await page.evaluate(async (ex: string) => {
+            const m = await import(ex);
+            (window as any).__s6op = m.runExclusive(() => new Promise((r) => { (window as any).__s6release = () => r({ ok: true, created: [] }); }));
+        }, EX);
+        const formDisabled = await waitUntil(page, (sel: string) => (document.querySelector(`${sel} button.mlm-instantiate__submit`) as HTMLButtonElement | null)?.disabled === true, form, 3000);
+        const items = await nodeMenu(page, need('RocketA1XL')).catch(() => [] as { label: string; disabled: boolean }[]);
+        const stillBusy = await page.evaluate(async (ex: string) => (await import(ex)).isExecuting() === true, EX);
+        await closeMenus(page);
+        await page.evaluate(async () => { (window as any).__s6release?.(); await (window as any).__s6op; });
+        await mlmIdle(page);
+        const itemsAfter = await nodeMenu(page, need('RocketA1XL')).catch(() => [] as { label: string; disabled: boolean }[]);
+        await closeMenus(page);
+        const enabledAfter = await waitUntil(page, (sel: string) => (document.querySelector(`${sel} button.mlm-instantiate__submit`) as HTMLButtonElement | null)?.disabled === false, form, 5000);
+        const menuItem = items.find((i) => i.label === 'Instantiate…');
+        const menuAfter = itemsAfter.find((i) => i.label === 'Instantiate…');
+        return [formDisabled && !!menuItem?.disabled && stillBusy && enabledAfter && menuAfter?.disabled === false,
+            JSON.stringify({ formDisabled, menuItem, stillBusy, enabledAfter, menuAfter, formThere: await page.locator(form).count() })];
+    });
+
+    await step('T21 clickPane (lib.ts) arms Undo in the MLM tab: after a reload, a pane click alone sets U.userHasInteracted and statehistory.globalcanundostate', async () => {
+        // Save, reload (U.userHasInteracted starts false again), reopen the project: the deep model opens in the MLM tab.
+        await page.evaluate(async () => {
+            const mod = await import('/src/api/persistance/projects.ts');
+            await (mod as any).ProjectsApi.save((window as any).LProject.getProject(), { silent: true });
+        });
+        await page.waitForTimeout(1500);
+        await page.goto(`${URL}/#/allProjects`, { waitUntil: 'domcontentloaded', timeout: 300000 });
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: 300000 });
+        await page.locator('button', { hasText: 'New Project' }).first().waitFor({ state: 'visible', timeout: 300000 });
+        await page.goto(`${URL}/#/project?id=${need('pid')}`, { waitUntil: 'domcontentloaded', timeout: 300000 });
+        await waitUntil(page, (id: string) => (window as any).LProject?.getProject?.()?.id === id && !!(window as any).store?.getState?.().idlookup?.[id], need('pid'));
+        await page.waitForTimeout(2000);
+        // A reopened project shows no model tab: open the deep model (open2 opens it in the MLM tab).
+        await page.evaluate(async (deep: string) => {
+            const w = window as any;
+            const D = w.defaultContext?.DockManager ?? (await import('/src/components/abstract/DockManager.tsx')).default;
+            await D.open2(w.LPointerTargetable.fromPointer(deep));
+        }, need('deep'));
+        const tabUp = await waitUntil(page, (sel: string) => document.querySelectorAll(`${sel} .react-flow__pane`).length === 1, TAB);
+        if (!tabUp) return [false, 'the MLM tab did not reopen after the reload'];
+        await page.waitForTimeout(3000);
+        await page.addStyleTag({ content: '.notification-widget, .notification-content, .donation-banner { pointer-events: none !important; display: none !important; }' }).catch(() => {});
+        const before = await undoFlags(page);
+        await clickPane(page);
+        const after = await undoFlags(page);
+        return [!before.globalcanundostate && after.globalcanundostate && after.userHasInteracted, JSON.stringify({ before, after })];
+    });
+}
+
+
 async function main(): Promise<number> {
     const only = process.env.S6_ONLY ? process.env.S6_ONLY.split(',').map((x) => x.trim()) : null;
-    const parts: [string, (p: Page) => Promise<void>][] = [['20', task20]];
+    const parts: [string, (p: Page) => Promise<void>][] = [['20', task20], ['21', task21]];
     const { browser, page } = await launch();
     try {
         for (const [name, run] of parts) {
