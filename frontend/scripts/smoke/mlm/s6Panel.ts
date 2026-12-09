@@ -609,6 +609,20 @@ async function task21(page: Page): Promise<void> {
         return [ok, JSON.stringify({ value: els[need('RocketA1XL.weight')]?.value ?? null })];
     });
 
+    await step('T21 review F6: weight stored as " 920.0" (through the shell); focusing and leaving its input without typing writes nothing, so " 920.0" stays', async () => {
+        const w = need('RocketA1XL.weight');
+        await page.evaluate(async (a: string[]) => (await import(a[0])).setValue(a[1], ' 920.0'), [ED, w]);
+        const set = await readUntil(page, (x) => x[w]?.value === ' 920.0', 10000);
+        const shown = await waitUntil(page, (sel: string) => (document.querySelector(sel) as HTMLInputElement | null)?.value === ' 920.0', valueOf('weight'), 5000);
+        await page.locator(valueOf('weight')).first().focus();
+        await page.locator(valueOf('weight')).first().blur();
+        await page.waitForTimeout(1000);
+        const after = (await read(page))[w]?.value ?? null;
+        await page.evaluate(async (a: string[]) => (await import(a[0])).setValue(a[1], '920.0'), [ED, w]);
+        await readUntil(page, (x) => x[w]?.value === '920.0', 10000);
+        return [set.ok && shown && after === ' 920.0', JSON.stringify({ set: set.ok, shown, after })];
+    });
+
     await step('T21 Review Focus 4 typing " 700.5 " in topTubeLength (blur) stores "700.5"; clearing it stores no value (null)', async () => {
         const tube = () => read(page).then((x) => Object.values(x).find((e) => e.container === need('RocketA1XL') && e.name === 'topTubeLength'));
         await page.locator(valueOf('topTubeLength')).fill(' 700.5 ');

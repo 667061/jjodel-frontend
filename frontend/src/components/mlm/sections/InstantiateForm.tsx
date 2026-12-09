@@ -9,7 +9,7 @@
  * - Text inputs commit on blur or Enter (§5.3).
  * It writes only through the S5 shell. Existing classes and plain inline layout only (rule 28); no emojis (rule 26).
  */
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { buildIndex } from '../../../model/mlm/deepIndex';
 import { ancestors } from '../../../model/mlm/levels';
 import { plannedFields } from '../../../model/mlm/plans';
@@ -80,24 +80,30 @@ function Choice(props: { options: readonly string[]; value: string; onChange(v: 
 }
 
 /** The value editor of a d = 0 attribute (class `mlm-value`): a select writes on change; text writes on blur or
- *  Enter, trimmed, null when empty, and only when it differs from the stored value. */
+ *  Enter, trimmed, null when empty, and only when it was typed in since the input got focus and differs from the
+ *  stored value (review S6-M4 F6: focusing and leaving does not rewrite a stored " 920.0"). */
 export function ValueEditor(props: { attributeId: Id; dataType: DataTypeRef | null; value: string | null }): JSX.Element {
     const { attributeId, dataType, value } = props;
     const w = valueWidget(dataType);
     const [draft, setDraft] = useState(value ?? '');
-    useEffect(() => setDraft(value ?? ''), [value, attributeId]);
+    // The draft when the input got focus, or after its last commit.
+    const atFocus = useRef(value ?? '');
+    useEffect(() => { setDraft(value ?? ''); atFocus.current = value ?? ''; }, [value, attributeId]);
     if (w.kind === 'select') return <Choice className="mlm-value" options={w.options} value={value ?? ''} onChange={(v) => setValue(attributeId, normaliseValue(v))} />;
     const commit = () => {
+        if (draft === atFocus.current) return;
         const v = normaliseValue(draft);
         // While another MLM operation runs, setValue writes nothing (it alerts): the input goes back to the stored value
         // (review S6-M4 F5).
         const written = v !== value && !isExecuting();
         if (v !== value) setValue(attributeId, v);
-        setDraft(written ? v ?? '' : value ?? '');
+        const next = written ? v ?? '' : value ?? '';
+        setDraft(next);
+        atFocus.current = next;
     };
     return (
         <input className="mlm-value form-control form-control-sm" aria-label="value" value={draft}
-            onChange={(e) => setDraft(e.target.value)} onBlur={commit}
+            onChange={(e) => setDraft(e.target.value)} onFocus={() => { atFocus.current = draft; }} onBlur={commit}
             onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commit(); } }} />
     );
 }
