@@ -689,7 +689,7 @@ async function task21(page: Page): Promise<void> {
         return [eq(targets.map((x) => x.trim()), ['O3']), JSON.stringify(targets)];
     });
 
-    await step('T21 FR-6.5 E2E: Instantiate… on RocketA1XL offers only O3; name Frame134123b, value left empty -> Frame134123b with one slot serialNumber and no value, exactly one WF-12 on it; after a pane click, one Ctrl+Z removes both', async () => {
+    await step('T21 FR-6.5 E2E: Instantiate… on RocketA1XL offers only O3; name Frame134123b, value left empty -> Frame134123b with one slot serialNumber and no value, exactly one WF-12 on it; after a pane click, one Ctrl+Z removes both and nothing else (review F7: the earlier forTallCyclists = "false" stays, the undo history shrinks by exactly one)', async () => {
         await selectClabject(page, 'RocketA1XL');
         await clickPane(page);
         await selectClabject(page, 'RocketA1XL');
@@ -710,9 +710,12 @@ async function task21(page: Page): Promise<void> {
         await clickPane(page);
         await page.keyboard.press(`${MOD}+z`);
         const goneOk = ids.length > 0 && await waitUntil(page, (xs: string[]) => xs.every((x) => !(window as any).store.getState().idlookup[x]), ids, 20000);
-        const ok = eq(targets, ['O3']) && !!fb && fb.container === need('O3') && eq(fb.types, [need('RocketA1XL')]) && slots.length === 1
+        await page.waitForTimeout(800);
+        const h2 = await historyLength(page);
+        const tall = Object.values(await read(page)).find((e) => e.container === need('ChallengerA2XL') && e.name === 'forTallCyclists')?.value ?? null;
+        const ok = h2 === h1 - 1 && tall === 'false' && eq(targets, ['O3']) && !!fb && fb.container === need('O3') && eq(fb.types, [need('RocketA1XL')]) && slots.length === 1
             && slots[0].name === 'serialNumber' && slots[0].value === null && recs.length === 1 && goneOk;
-        return [ok, JSON.stringify({ targets, fb: fb ? { container: fb.container, types: fb.types } : null, slots: slots.map((s) => [s.name, s.value]), wf12: recs.length, hist: `${h0} -> ${h1}`, goneOk })];
+        return [ok, JSON.stringify({ targets, fb: fb ? { container: fb.container, types: fb.types } : null, slots: slots.map((s) => [s.name, s.value]), wf12: recs.length, hist: `${h0} -> ${h1} -> ${h2}`, goneOk, forTallCyclists: tall })];
     });
 
     await step('T21 FR-6.6 E2E: Instantiate… on RocketA1XL, O3, name Frame134123c, serialNumber "s134123" -> the slot holds it and Frame134123c has no record', async () => {
