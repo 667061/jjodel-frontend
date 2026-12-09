@@ -747,6 +747,24 @@ async function task21(page: Page): Promise<void> {
         return [ok && title === 'Instantiate RacingFrame' && target === 'O2', JSON.stringify({ ok, title, target })];
     });
 
+    await step('T21 review F9 FR-6.8 E2E: palette of O3, Customer, name SusanStorm, fullName "Susan Storm", Instantiate -> SusanStorm on O3 typed by Customer, potency (1, 1, 0), one slot fullName typed by Customer.fullName holding "Susan Storm"', async () => {
+        await pickLevel(page, 'O3');
+        await page.locator(`${LEVELS} .mlm-levels__type`, { hasText: 'Customer' }).first().click({ timeout: 10000 });
+        const form = `${SEL} .mlm-instantiate`;
+        const opened = await waitUntil(page, (sel: string) => (document.querySelector(`${sel} .mlm-instantiate__title`)?.textContent ?? '').trim() === 'Instantiate Customer', form, 10000);
+        await page.locator(`${form} input.mlm-instantiate__name`).fill('SusanStorm');
+        await page.locator(`${form} .mlm-instantiate__value[data-field="fullName"]`).fill('Susan Storm');
+        await page.locator(`${form} button.mlm-instantiate__submit`).click();
+        await mlmIdle(page);
+        const { els, ok } = await readUntil(page, (x) => !!clabjectNamed(x, 'SusanStorm'), 20000);
+        const s = clabjectNamed(els, 'SusanStorm');
+        const slots = (s?.features ?? []).map((f) => els[f]).filter(Boolean);
+        const fullNameType = Object.values(els).find((e) => e.container === need('Customer') && e.name === 'fullName')?.id ?? null;
+        const good = opened && ok && !!s && s.container === need('O3') && eq(s.types, [need('Customer')]) && potIs(s.pot, 1, 1, 0)
+            && slots.length === 1 && slots[0].name === 'fullName' && eq(slots[0].types, [fullNameType]) && slots[0].value === 'Susan Storm';
+        return [good, JSON.stringify({ opened, s: s ? { container: s.container, types: s.types, pot: s.pot } : null, slots: slots.map((x) => ({ name: x.name, types: x.types, value: x.value ?? null })), fullNameType })];
+    });
+
     await step('T21 node menu: "Instantiate…" on RocketA1XL opens the column\'s Instantiate form for RocketA1XL; "Add attribute…" opens the "+ attribute" form', async () => {
         const items = await nodeMenu(page, need('RocketA1XL'));
         await menuChoose(page, 'Instantiate…');
