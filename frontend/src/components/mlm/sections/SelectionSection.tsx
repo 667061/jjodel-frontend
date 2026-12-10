@@ -7,13 +7,15 @@
  *   the bound of a typed element (decision 0015): the refusal text is shown and the inputs go back to the stored
  *   triple.
  * - "+ attribute" offers MLM_PRIMITIVES and the enumerations of the clabject's level and the levels above (§6.2).
+ * - A selected level (a Model; slice S7, FR-1.2, C2) shows the level inspector: its header in the clabject form and its
+ *   potency through the same PotencyEditor; no name input, abstract flag, fields or buttons.
  * It writes only through the S5 shell. Existing classes and plain inline layout only (rule 28); no emojis (rule 26).
  */
 import React, { useEffect, useMemo, useState } from 'react';
 import { Selectors } from '../../../joiner';
 import { buildIndex } from '../../../model/mlm/deepIndex';
 import { effectivePotency, formatPotency } from '../../../model/mlm/potency';
-import type { DeepAttribute, DeepClabject, DeepElement, DeepModel, Id, StoredPotency } from '../../../model/mlm/types';
+import type { DeepAttribute, DeepClabject, DeepElement, DeepLevel, DeepModel, Id, StoredPotency } from '../../../model/mlm/types';
 import { executeAddAttribute, isExecuting } from '../shell/executor';
 import { rename, setFlag, setPotency } from '../shell/edits';
 import { MLM_CLASS as C, MLM_STYLE as S, PotencyInputs, potencyFromInputs } from './LevelsSection';
@@ -27,6 +29,12 @@ const same = (a: StoredPotency, b: StoredPotency): boolean => a.start === b.star
 /** The classifier id of a primitive data type, or null when Jjodel has none of that name. */
 function primitiveId(name: string): Id | null {
     try { return (Selectors.getPrimitiveType(name as never) as { id?: Id } | undefined)?.id ?? null; } catch { return null; }
+}
+
+/** Pure: the level inspector's header, in the clabject form: 'O0' when untyped, 'O1 : O0' when typed. */
+export function levelHeader(m: DeepModel, level: DeepLevel): string {
+    const typeNames = level.types.map((t) => m.elements.get(t)?.name ?? t);
+    return typeNames.length ? `${level.name} : ${typeNames.join(', ')}` : level.name;
 }
 
 /** The data-type name of a field, for its label. */
@@ -161,8 +169,20 @@ export function SelectionSection({ m, clabjectId, fieldId, selectField, onInstan
     const ix = useMemo(() => buildIndex(m), [m]);
     const busy = useMlmBusy();
     const c = clabjectId != null ? m.elements.get(clabjectId) : undefined;
+    if (c && c.cls === 'Model') {
+        // The level inspector (C2): header and potency only. The column's open form and note stay below it.
+        const lv = c as DeepLevel;
+        return (
+            <div className="mlm-selection mlm-selection--level" data-id={lv.id} data-kind="level" style={{ fontSize: 12 }}>
+                <div className="mlm-selection__header" style={{ fontWeight: 600, marginBottom: 4 }}>{levelHeader(m, lv)}</div>
+                <PotencyEditor elementId={lv.id} pot={lv.pot} className="mlm-selection__potency" />
+                {note && <div className={`mlm-selection__note ${C.note}`} style={{ marginTop: 4 }}>{note}</div>}
+                {form}
+            </div>
+        );
+    }
     if (!c || c.cls !== 'Clabject') {
-        return <div className={`mlm-selection ${C.note}`} style={{ fontSize: 12 }}>Select a clabject on the canvas.{form}</div>;
+        return <div className={`mlm-selection ${C.note}`} style={{ fontSize: 12 }}>Select a clabject or a level on the canvas.{form}</div>;
     }
     const cl = c as DeepClabject;
     const typeNames = cl.types.map((t) => m.elements.get(t)?.name ?? t);

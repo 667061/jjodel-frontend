@@ -1,6 +1,8 @@
 /**
  * The Levels section of the MLM column (thesis plan Task 20; architecture §6.2):
- * - the levels in order (`levelsInOrder`) with their stored potency (`1-1-3`); a click selects a level;
+ * - the levels in order (`levelsInOrder`) with their stored potency (`1-1-3`); a click makes a level current and,
+ *   when it is drawn, selects its node through `selectOnCanvas` (slice S7, FR-1.2, C1); a canvas selection of a level
+ *   node also makes that level current (`useCanvasLevel`);
  * - "+ level" below the selected level (`executeAddLevel`; FR-2), showing the planner's refusal (FR-2.2);
  * - the creation palette of the selected level ("Create on O2": `validTypesAt`, FR-6.7); a click on a type asks the
  *   column to open the Instantiate form for it with that level preset;
@@ -8,14 +10,16 @@
  *   (`addEnumeration`; FR-4.5).
  * It writes only through the S5 shell. Existing classes and plain inline layout only (rule 28); no emojis (rule 26).
  */
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { buildIndex } from '../../../model/mlm/deepIndex';
 import { levelsInOrder } from '../../../model/mlm/levels';
 import { formatPotency } from '../../../model/mlm/potency';
 import type { DeepModel, Id, StoredPotency } from '../../../model/mlm/types';
 import { validTypesAt } from '../../../model/mlm/validTypes';
 import { executeAddLevel } from '../shell/executor';
-import { addEnumeration, createTopClabject } from '../shell/edits';
+import { addEnumeration, createTopClabject, vertexOf } from '../shell/edits';
+import { selectOnCanvas } from '../mlmHostHooks';
+import { levelRowClick, useCanvasLevel } from '../useMlmSelection';
 
 // ---------------------------------------------------------------- pure helpers
 
@@ -99,7 +103,22 @@ export function LevelsSection({ modelId, m, onCreate }: LevelsSectionProps): JSX
     const palette = current != null ? validTypesAt(m, ix, current) : [];
     const nameOf = (x: Id) => m.elements.get(x)?.name ?? x;
 
-    const pick = (id: Id) => { setPicked(id); setMessage(null); if (open === 'untyped' && m.elements.get(id)?.types.length) setOpen(null); };
+    // The current level as last rendered or picked: set synchronously by pick, so that the canvas echo of a row click
+    // (useCanvasLevel) finds the level already current and changes nothing (design 02 §3.2, "echo-safe picks").
+    const currentRef = useRef<Id | null>(current);
+    currentRef.current = current;
+
+    const pick = (id: Id) => { currentRef.current = id; setPicked(id); setMessage(null); if (open === 'untyped' && m.elements.get(id)?.types.length) setOpen(null); };
+
+    /** A row click: the level becomes current; when it has a vertex, its node is selected through SELECT_NODE (the
+     *  column's one selection channel). A level with no vertex only becomes current (R-09). */
+    const selectRow = (id: Id) => {
+        const a = levelRowClick(id, vertexOf(id));
+        pick(a.current);
+        if (a.selectOnCanvas) selectOnCanvas(modelId, id);
+    };
+
+    useCanvasLevel(modelId, (id) => { if (id !== currentRef.current) pick(id); });
 
     const addLevel = async () => {
         if (current == null) return;
@@ -134,7 +153,7 @@ export function LevelsSection({ modelId, m, onCreate }: LevelsSectionProps): JSX
                         <button key={id} type="button" data-id={id} data-name={lv.name} aria-pressed={sel}
                             className={`mlm-levels__level btn btn-sm ${sel ? 'btn-secondary is-selected' : 'btn-outline-secondary'}`}
                             style={{ textAlign: 'left', display: 'flex', justifyContent: 'space-between' }}
-                            onClick={() => pick(id)}>
+                            onClick={() => selectRow(id)}>
                             <span>{lv.name}</span>{' '}
                             <span>{formatPotency(lv.pot)}</span>
                         </button>
