@@ -15,7 +15,8 @@ import { EditorV2 } from '../editor-v2/EditorV2';
 import { ActiveEditorProvider } from '../editor-v2/ActiveEditorContext';
 import '../abstract/tabs/EditorSwitch.scss';
 import { MlmColumn } from './MlmColumn';
-import { mlmHostHooks, selectOnCanvas } from './mlmHostHooks';
+import type { MlmFormRequest } from './MlmColumn';
+import { mlmHostHooks } from './mlmHostHooks';
 
 interface OwnProps { modelid: Pointer<DModel, 1, 1, LModel> }
 interface StateProps { model?: LModel; graph?: LGraph }
@@ -29,11 +30,13 @@ function MlmTabComponent({ modelid, model, graph }: AllProps): JSX.Element {
     const [ask, setAsk] = useState<Ask | null>(null);
     const askRef = useRef<Ask | null>(null);
     askRef.current = ask;
-    // Until S6 (Task 21) wires the column's forms, "Instantiate…" and "Add attribute…" select the clabject on the
-    // canvas (SELECT_NODE), so EditorV2 emits CANVAS_SELECTION_CHANGED, which the column follows (architecture §6.2).
+    // "Instantiate…" and "Add attribute…" open the column's forms (thesis plan Task 21; architecture §6.2): the column
+    // selects the clabject on the canvas (SELECT_NODE) when it is not selected yet, and shows the form in its Selection
+    // section. `seq` makes a second request for the same clabject a new one.
+    const [request, setRequest] = useState<(MlmFormRequest & { seq: number }) | null>(null);
     const hostHooks = useMemo(() => mlmHostHooks(modelid, {
-        openInstantiate: (id) => selectOnCanvas(modelid, id),
-        openAddAttribute: (id) => selectOnCanvas(modelid, id),
+        openInstantiate: (id) => setRequest((r) => ({ kind: 'instantiate', clabjectId: id, seq: (r?.seq ?? 0) + 1 })),
+        openAddAttribute: (id) => setRequest((r) => ({ kind: 'addAttribute', clabjectId: id, seq: (r?.seq ?? 0) + 1 })),
         confirm: (title, message) => new Promise<boolean>((resolve) => setAsk({ title, message, resolve })),
     }), [modelid]);
     // Closing the tab while the dialog is open cancels the delete, so the operation lock is released.
@@ -67,7 +70,7 @@ function MlmTabComponent({ modelid, model, graph }: AllProps): JSX.Element {
         <div className="mlm-tab w-100 h-100" style={{ display: 'flex', overflow: 'hidden' }}>
             <ContextMenu graph={graph.id} />
             {/* Left of the canvas, where the hidden palette would be: on the right, Jjodel's floating panel covers it (choice C4). */}
-            <MlmColumn modelid={model.id} />
+            <MlmColumn modelid={model.id} request={request} />
             {/* The flow branch of EditorSwitch.tsx. */}
             <div style={{ flex: '1 1 auto', minWidth: 0, height: '100%' }}>
                 <ActiveEditorProvider>

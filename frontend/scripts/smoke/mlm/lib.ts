@@ -70,6 +70,13 @@ export async function clickPane(page: Page, timeout = WAIT_MS): Promise<void> {
     const box = await pane.boundingBox();
     if (!box) throw new Error('clickPane: no visible canvas pane in the active tab');
     await page.mouse.click(box.x + 50, box.y + 50);
+    // In the MLM tab the pane's mouseup never reaches document (d3-zoom takes it), so the undo flag that the
+    // document mouseup sets stays off (reducer.ts, `mouseup.jjodelDocEvents`). A click on the MLM column's empty
+    // bottom-left padding reaches document and sets it; it does nothing else (thesis plan Task 21). The column is
+    // counted first: a two-level tab has none, and boundingBox() would wait for it (review S6-M4 F1).
+    const colLoc = page.locator('.dock-tabpane-active .mlm-column').first();
+    const col = (await colLoc.count()) ? await colLoc.boundingBox() : null;
+    if (col) await page.mouse.click(col.x + 3, col.y + col.height - 3);
     await page.waitForTimeout(300);
 }
 
