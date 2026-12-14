@@ -19,7 +19,7 @@
  *   within PLACE_WAIT_MS, nothing is placed and no error is shown (C8).
  */
 import type { Node, Edge } from '@xyflow/react';
-import { store } from '../../joiner';
+import { LPointerTargetable, store } from '../../joiner';
 import { U } from '../../common/U';
 import { JjodelEvents } from '../../events/registry';
 import type { ContextMenuItem } from '../editor-v2/ContextMenu';
@@ -140,9 +140,17 @@ export async function placeOnCanvas(modelId: Id, elementId: Id): Promise<void> {
         // The drawn node, for its size; the position is written also when it is not drawn in time.
         let tab = mlmTabOf(modelId);
         while (drawnSize(tab, vid) == null && Date.now() < end) { await sleep(PLACE_POLL_MS); tab = mlmTabOf(modelId); }
-        const m = readDeepModel(state(), modelId);
-        const ix = buildIndex(m);
-        const level = bandLevelOf(m, ix, elementId);
+        // The element's level, once its slots have landed: a new level's `level` slot lands after the executor's step 7
+        // starts (measured 2026-12-10: still empty when "+ level" reached step 7), so it is waited for, in the same budget.
+        let m = readDeepModel(state(), modelId);
+        let ix = buildIndex(m);
+        let level = bandLevelOf(m, ix, elementId);
+        while (level < 0 && Date.now() < end) {
+            await sleep(PLACE_POLL_MS);
+            m = readDeepModel(state(), modelId);
+            ix = buildIndex(m);
+            level = bandLevelOf(m, ix, elementId);
+        }
         if (level < 0) return;
         const key = getActiveLayoutKey();
         const look = idl();
@@ -164,18 +172,66 @@ export async function mlmLayout(modelId: Id, nodes: Node[], edges: Edge[]): Prom
         const m = readDeepModel(state(), modelId);
         const ix = buildIndex(m);
         const tab = mlmTabOf(modelId);
-        const bandNodes = toBandNodes(nodes, idl(), m, ix).map((n) => {
+        const all = await withDrawnNodes(m, tab, nodes);
+        const bandNodes = toBandNodes(all, idl(), m, ix).map((n) => {
             const s = drawnSize(tab, n.id);
             return s ? { ...n, width: s.width, height: s.height } : n;
         });
         const bandEdges = toBandEdges(edges, new Set(bandNodes.map((n) => n.id)));
-        const pos = await layoutLevelBands(bandNodes, bandEdges);        return nodes.map((n) => {
+        const pos = await layoutLevelBands(bandNodes, bandEdges);
+        return all.map((n) => {
             const p = pos.get(n.id);
             return p ? { ...n, position: { x: p.x, y: p.y } } : n;
         });
     } catch {
         return nodes;
     }
+}
+
+/** The elements of m that are drawn as nodes: its levels, its clabjects and the levels' owned enumerations. */
+function drawnElementIds(m: ReturnType<typeof readDeepModel>): Id[] {
+    const out: Id[] = [];
+    for (const x of m.elements.values()) {
+        if (x.cls === 'Clabject') out.push(x.id);
+        if (x.cls === 'Model') out.push(x.id, ...x.ownedEnumerations);
+    }
+    return out;
+}
+
+/**
+ * The nodes the layout covers: `nodes`, plus the drawn nodes of m's elements that `nodes` lacks.
+ * EditorV2 replaces the canvas's nodes with what hostHooks.layout returns (EditorV2.tsx:4097). On a first open the
+ * populate run's later vertices are drawn while the layout runs (measured 2026-12-10, s7Layout C7: 9 nodes drawn at
+ * 453 ms, 13 at 981 ms, 9 again at 1294 ms after the layout's setNodes), so a node left out here vanishes from the
+ * canvas. So, with the tab mounted, the layout waits within PLACE_WAIT_MS until every level, clabject and owned
+ * enumeration of m is drawn, and adds each drawn one that `nodes` lacks, built as useJjomSync builds it
+ * (jjomVertexToRFNode, loaded lazily). Only drawn nodes are added: useJjomSync has already put them on the canvas, so
+ * it does not add them again.
+ */
+async function withDrawnNodes(m: ReturnType<typeof readDeepModel>, tab: Element | null, nodes: Node[]): Promise<Node[]> {
+    if (!tab) return nodes;
+    const ids = drawnElementIds(m);
+    const drawn = (): Id[] => {
+        const out: Id[] = [];
+        for (const id of ids) {
+            const v = vertexOf(id);
+            if (v != null && drawnSize(tab, v) != null) out.push(v);
+        }
+        return out;
+    };
+    const end = Date.now() + PLACE_WAIT_MS;
+    let vids = drawn();
+    while (vids.length < ids.length && Date.now() < end) { await sleep(PLACE_POLL_MS); vids = drawn(); }
+    const have = new Set(nodes.map((n) => n.id));
+    const missing = vids.filter((v) => !have.has(v));
+    if (missing.length === 0) return nodes;
+    const { jjomVertexToRFNode } = await import('../editor-v2/utils/jjomTransformers');
+    const extra: Node[] = [];
+    for (const v of missing) {
+        const n = jjomVertexToRFNode(LPointerTargetable.fromPointer(v as never));
+        if (n) extra.push(n);
+    }
+    return [...nodes, ...extra];
 }
 
 /** The MLM tab's hooks: hidePalette, disableDuplicate, nodeMenuItems, onDeleteRequest, onEdgeDeleteRequest and layout.
