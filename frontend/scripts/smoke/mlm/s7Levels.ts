@@ -16,10 +16,12 @@
  * (deepModelReader.readDeepModel; statehistory for the undo history). Undo is armed with lib.ts clickPane (a real gesture).
  * Negative controls (P12): the "one SELECT_NODE" predicate must reject two events; the "no clabject controls"
  * predicate must reject an inspector with an Instantiate button; the BC1 level-list predicate must reject O1 before O0;
- * the R-20 outcome classifier must reject a refusal shown together with a stored raise.
+ * the R-20 outcome classifier must reject a refusal shown together with a stored raise; and, live in Part A's R-08 step,
+ * the empty-pane criterion must reject a point on O1's node (07-test-recheck-r08.md).
  *
- * Expected on the branch head once S7 is in: only PASS lines, four `CONTROL ok ...` lines and
- * `SUMMARY pass=22 fail=0 controls_ok=4 controls_broken=0`, exit 0. S7_ONLY=A,B runs only those parts.
+ * Expected on the branch head once S7 is in: only PASS lines, five `CONTROL ok ...` lines and
+ * `SUMMARY pass=22 fail=0 controls_ok=5 controls_broken=0`, exit 0. S7_ONLY=A,B runs only those parts (without Part A,
+ * the R-08 control does not run: controls_ok=4).
  *
  *   PROBE_URL=http://localhost:3077 MLM_BROWSER=msedge \
  *     node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/smoke/mlm/s7Levels.ts
@@ -197,6 +199,69 @@ async function nodeOf(page: Page, elementId: string): Promise<string> {
 
 async function selectedNodeIds(page: Page): Promise<string[]> {
     return page.evaluate((tab: string) => [...document.querySelectorAll(`${tab} .react-flow__node.selected`)].map((e) => e.getAttribute('data-id') ?? ''), TAB);
+}
+
+type PaneProbe = {
+    point: { x: number; y: number } | null; empty: boolean; under: string;
+    fixed: { x: number; y: number; under: string } | null; viewport: string;
+    nodes: { name: string; x: number; y: number; w: number; h: number }[];
+};
+
+/** R-08 (07-test-recheck-r08.md): the empty-pane criterion, in one place. A viewport point is empty when
+ *  document.elementFromPoint is the active tab's .react-flow__pane element itself, at the point and 8 px to each side
+ *  of it: a node, an edge, an edge label, the minimap, the controls or an overlay is not empty. With `at` it judges that
+ *  point (`empty`, `under`); without, `point` is the first empty point of a 20 px grid over the visible pane, or null.
+ *  It also reports what lies under lib.ts clickPane's fixed point (pane + (50, 50)), the viewport transform and the
+ *  nodes' flow boxes, so that the step's detail shows the setup it ran on. */
+async function paneProbe(page: Page, at?: { x: number; y: number }): Promise<PaneProbe> {
+    return page.evaluate((a: { tab: string; at: { x: number; y: number } | null }) => {
+        const idl = (window as any).store?.getState?.().idlookup ?? {};
+        const pane = document.querySelector(`${a.tab} .react-flow__pane`) as HTMLElement | null;
+        const nameOf = (vid: string): string => idl[idl[vid]?.model]?.name ?? vid;
+        const under = (u: number, v: number): string => {
+            const el = document.elementFromPoint(u, v);
+            if (!el) return 'nothing';
+            if (el === pane) return 'pane';
+            const n = el.closest('.react-flow__node');
+            if (n) return `node ${nameOf(n.getAttribute('data-id') ?? '')}`;
+            const e = el.closest('.react-flow__edge');
+            if (e) return `edge ${e.getAttribute('data-id') ?? ''}`;
+            if (el.closest('.react-flow__edgelabel-renderer')) return 'edge label';
+            return `${el.tagName.toLowerCase()}.${(typeof el.className === 'string' ? el.className : '').trim().split(/\s+/).slice(0, 2).join('.')}`;
+        };
+        const empty = (u: number, v: number): boolean => !!pane && [[0, 0], [8, 0], [-8, 0], [0, 8], [0, -8]].every(([du, dv]) => document.elementFromPoint(u + du, v + dv) === pane);
+        const vp = (document.querySelector(`${a.tab} .react-flow__viewport`) as HTMLElement | null)?.style.transform ?? '';
+        const nodes = [...document.querySelectorAll(`${a.tab} .react-flow__node`)].map((el) => {
+            const h = el as HTMLElement;
+            const m = /translate\(\s*(-?[\d.]+)px,\s*(-?[\d.]+)px\)/.exec(h.style.transform) ?? [];
+            return { name: nameOf(h.getAttribute('data-id') ?? ''), x: Math.round(Number(m[1])), y: Math.round(Number(m[2])), w: h.offsetWidth, h: h.offsetHeight };
+        });
+        const r = pane?.getBoundingClientRect() ?? null;
+        const fixed = r ? { x: Math.round(r.left + 50), y: Math.round(r.top + 50), under: under(r.left + 50, r.top + 50) } : null;
+        if (a.at) return { point: a.at, empty: empty(a.at.x, a.at.y), under: under(a.at.x, a.at.y), fixed, viewport: vp, nodes };
+        let point: { x: number; y: number } | null = null;
+        if (r) {
+            for (let v = Math.round(r.top + 20); v < r.bottom - 20 && !point; v += 20) {
+                for (let u = Math.round(r.left + 20); u < r.right - 20; u += 20) {
+                    if (empty(u, v)) { point = { x: u, y: v }; break; }
+                }
+            }
+        }
+        return { point, empty: !!point, under: point ? under(point.x, point.y) : 'no empty point', fixed, viewport: vp, nodes };
+    }, { tab: TAB, at: at ?? null });
+}
+
+/** Waits (at most 3 s) until the canvas viewport transform is the same in two reads 300 ms apart: a row click
+ *  (SELECT_NODE) can move the view, and R-08 measures its pane point after that move. */
+async function viewportSettled(page: Page): Promise<void> {
+    const vp = () => page.evaluate((tab: string) => (document.querySelector(`${tab} .react-flow__viewport`) as HTMLElement | null)?.style.transform ?? '', TAB);
+    let last = await vp();
+    for (let i = 0; i < 10; i++) {
+        await page.waitForTimeout(300);
+        const now = await vp();
+        if (now === last) return;
+        last = now;
+    }
 }
 
 async function closeMenus(page: Page): Promise<void> {
@@ -590,14 +655,26 @@ async function partA(page: Page): Promise<void> {
         return [ok, JSON.stringify({ instOpen, afterRow: { header: a.header, forms: a.forms }, instAgain, addOpen, afterNode: { header: b.header, forms: b.forms }, addAgain })];
     });
 
-    await step('S7L R-08 with O1 selected (row), a click on the empty canvas pane: the selection is empty and the current level stays O1', async () => {
+    // R-08 re-check (thesis/runs/S7-M2/07-test-recheck-r08.md; Elias's choices C14, C15): the click goes to a measured
+    // empty pane point, not to lib.ts clickPane's fixed pane + (50, 50), which the band layout puts on a node.
+    await step('S7L R-08 with O1 selected (row), a click on the empty canvas pane (a measured point where elementFromPoint is the pane itself): the selection is empty and the current level stays O1', async () => {
         await pickLevel(page, 'O1');
+        await viewportSettled(page);
         const before = await inspector(page);
-        await clickPane(page);
+        const found = await paneProbe(page);
+        // P12 control, live: the same criterion must reject a point on O1's node (here the centre of its box).
+        const o1 = await page.locator(await nodeOf(page, need('O1'))).first().boundingBox();
+        const onNode = o1 ? await paneProbe(page, { x: Math.round(o1.x + o1.width / 2), y: Math.round(o1.y + o1.height / 2) }) : null;
+        control('negative control (P12): the R-08 empty-pane criterion accepts a point on O1\'s node', !onNode || onNode.empty || !onNode.under.startsWith('node '),
+            JSON.stringify({ under: onNode?.under ?? 'no node box for O1' }));
+        if (!found.point) throw new Error(`setup missing: no empty pane point ${JSON.stringify({ fixed: found.fixed, viewport: found.viewport, nodes: found.nodes })}`);
+        const at = await paneProbe(page, found.point);
+        if (!at.empty) throw new Error(`setup missing: the pane point ${JSON.stringify(found.point)} is no longer empty (${at.under})`);
+        await page.mouse.click(found.point.x, found.point.y);
         await page.waitForTimeout(500);
         const v = await inspector(page);
         const cur = await currentLevel(page);
-        return [before.header === 'O1 : O0' && v.header === '' && v.potInputs === 0 && cur === 'O1', JSON.stringify({ before: before.header, after: v.header, potInputs: v.potInputs, current: cur, selected: await selectedNodeIds(page) })];
+        return [before.header === 'O1 : O0' && v.header === '' && v.potInputs === 0 && cur === 'O1', JSON.stringify({ before: before.header, after: v.header, potInputs: v.potInputs, current: cur, selected: await selectedNodeIds(page), click: { ...found.point, under: at.under }, clickPaneFixedPoint: found.fixed, viewport: found.viewport, nodes: found.nodes })];
     });
 
     // R-09 (a level with no vertex) has no E2E step: Elias's choice C13 (2026-12-10; 02-design.md §3.1 amendment,
