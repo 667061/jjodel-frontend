@@ -11,20 +11,32 @@
  *   shown with U.alert('w', …) (C2); while an MLM operation runs, a delete shows the BUSY warning and does nothing.
  * - Edges are not deleted; the edge note is shown instead (C7), after a delete only when a selected edge stays (its
  *   record and both end vertices are still in the store).
- * No layout hook (S7).
+ * - `layout` (slice S7, Task 23; architecture §6.5; FR-9.4): the level-band layout (`mlmLayout`), which EditorV2 uses on
+ *   the first open of a graph with no layout record and for the toolbar's Auto layout. On any error the nodes come back
+ *   unchanged.
+ * - Building the hooks assigns the executor's step 7 `executorHooks.placeNewNode = placeOnCanvas`: a new node goes to
+ *   the end of its level's row; only its own vertex is written. With no mounted MLM column of the model, or no vertex
+ *   within PLACE_WAIT_MS, nothing is placed and no error is shown (C8).
  */
-import { store } from '../../joiner';
+import type { Node, Edge } from '@xyflow/react';
+import { LPointerTargetable, store } from '../../joiner';
 import { U } from '../../common/U';
 import { JjodelEvents } from '../../events/registry';
 import type { ContextMenuItem } from '../editor-v2/ContextMenu';
 import type { EditorV2HostHooks } from '../editor-v2/hostHooks';
 import { resolveElementIds } from '../editor-v2/utils/canvasSelection';
+import { syncPositionBatchToJjom } from '../editor-v2/sync/canvasToJjom';
+import { getActiveLayoutKey } from '../editor-v2/viewpoint/layout/vertexLayoutAdapter';
+import { readVertexLayout } from '../editor-v2/viewpoint/layout/vertexLayout';
+import type { VertexLayoutSource } from '../editor-v2/viewpoint/layout/vertexLayout';
 import type { DState } from '../../joiner';
+import { buildIndex } from '../../model/mlm/deepIndex';
 import type { Id } from '../../model/mlm/types';
 import { readDeepModel } from './shell/deepModelReader';
 import { pointerOf } from './shell/mlmMarker';
 import { DELETE_CANCELLED, deleteWithCascade, vertexOf } from './shell/edits';
-import { BUSY_MESSAGE, isExecuting } from './shell/executor';
+import { BUSY_MESSAGE, executorHooks, isExecuting } from './shell/executor';
+import { BAND_DEFAULT_SIZE, bandLevelOf, existingPlacements, layoutLevelBands, placeNewNode, toBandEdges, toBandNodes } from './layout/levelBands';
 
 /** Shown with U.alert('i', …) when a selected edge is left by a delete, or an edge delete is asked for (C7). Text fixed 2026-11-30. */
 export const EDGE_NOTE = "Types, supertypes and level membership can't be removed by deleting an edge.";
@@ -93,8 +105,140 @@ export function selectOnCanvas(modelId: Id, elementId: Id): void {
     window.dispatchEvent(new CustomEvent(JjodelEvents.SELECT_NODE, { detail: { nodeId: vertexOf(elementId) ?? elementId, modelId } }));
 }
 
-/** The MLM tab's hooks: hidePalette, disableDuplicate, nodeMenuItems, onDeleteRequest and onEdgeDeleteRequest; no layout. */
+// ---------------------------------------------------------------- level bands (S7, Task 23)
+
+/** How long placement waits for the new node's vertex and drawn node (C8, answer 8a of 02). */
+export const PLACE_WAIT_MS = 2000;
+export const PLACE_POLL_MS = 10;
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const hasDom = (): boolean => typeof document !== 'undefined';
+
+/** The mounted MLM tab of modelId (the tab that holds its column), or null. */
+function mlmTabOf(modelId: Id): Element | null {
+    if (!hasDom()) return null;
+    const col = [...document.querySelectorAll('.mlm-column')].find((c) => c.getAttribute('data-modelid') === modelId);
+    return col ? col.closest('.mlm-tab') ?? col.parentElement : null;
+}
+
+/** The drawn size of a vertex's node in `tab` (layout sizes, unaffected by the viewport's scale), or null. */
+function drawnSize(tab: Element | null, vertexId: string): { width: number; height: number } | null {
+    if (!tab) return null;
+    const el = [...tab.querySelectorAll('.react-flow__node')].find((e) => e.getAttribute('data-id') === vertexId) as HTMLElement | undefined;
+    return el && el.offsetWidth > 0 && el.offsetHeight > 0 ? { width: el.offsetWidth, height: el.offsetHeight } : null;
+}
+
+/** executorHooks.placeNewNode (§5.2 step 7): places elementId's node at the end of its level's row. Never throws.
+ *  Does nothing when no MLM column of modelId is mounted, or when no vertex (or no level) is found in time (C8). */
+export async function placeOnCanvas(modelId: Id, elementId: Id): Promise<void> {
+    try {
+        if (!mlmTabOf(modelId)) return;
+        const end = Date.now() + PLACE_WAIT_MS;
+        let vid = vertexOf(elementId);
+        while (vid == null && Date.now() < end) { await sleep(PLACE_POLL_MS); vid = vertexOf(elementId); }
+        if (vid == null) return;
+        // The drawn node, for its size; the position is written also when it is not drawn in time.
+        let tab = mlmTabOf(modelId);
+        while (drawnSize(tab, vid) == null && Date.now() < end) { await sleep(PLACE_POLL_MS); tab = mlmTabOf(modelId); }
+        // The element's level, once its slots have landed: a new level's `level` slot lands after the executor's step 7
+        // starts (measured 2026-12-10: still empty when "+ level" reached step 7), so it is waited for, in the same budget.
+        let m = readDeepModel(state(), modelId);
+        let ix = buildIndex(m);
+        let level = bandLevelOf(m, ix, elementId);
+        while (level < 0 && Date.now() < end) {
+            await sleep(PLACE_POLL_MS);
+            m = readDeepModel(state(), modelId);
+            ix = buildIndex(m);
+            level = bandLevelOf(m, ix, elementId);
+        }
+        if (level < 0) return;
+        const key = getActiveLayoutKey();
+        const look = idl();
+        const existing = existingPlacements(look, key, m, ix, (v) => drawnSize(tab, v), vid);
+        const own = readVertexLayout((look[vid] ?? {}) as VertexLayoutSource, key);
+        const size = drawnSize(tab, vid)
+            ?? (typeof own.w === 'number' && typeof own.h === 'number' && own.w > 0 && own.h > 0 ? { width: own.w, height: own.h } : { ...BAND_DEFAULT_SIZE });
+        const p = placeNewNode(existing, level, size);
+        syncPositionBatchToJjom([{ id: vid, x: p.x, y: p.y }]);
+    } catch {
+        // C8: placement is best effort; the operation it serves goes on, and no error is shown.
+    }
+}
+
+/** hostHooks.layout: the level-band layout of the MLM canvas. A node's size is its drawn size when the node is in the
+ *  DOM, else nodeSize. On any error the nodes come back unchanged. */
+export async function mlmLayout(modelId: Id, nodes: Node[], edges: Edge[]): Promise<Node[]> {
+    try {
+        const m = readDeepModel(state(), modelId);
+        const ix = buildIndex(m);
+        const tab = mlmTabOf(modelId);
+        const all = await withDrawnNodes(m, tab, nodes);
+        const bandNodes = toBandNodes(all, idl(), m, ix).map((n) => {
+            const s = drawnSize(tab, n.id);
+            return s ? { ...n, width: s.width, height: s.height } : n;
+        });
+        const bandEdges = toBandEdges(edges, new Set(bandNodes.map((n) => n.id)));
+        const pos = await layoutLevelBands(bandNodes, bandEdges);
+        return all.map((n) => {
+            const p = pos.get(n.id);
+            return p ? { ...n, position: { x: p.x, y: p.y } } : n;
+        });
+    } catch {
+        return nodes;
+    }
+}
+
+/** The elements of m that are drawn as nodes: its levels, its clabjects and the levels' owned enumerations. */
+function drawnElementIds(m: ReturnType<typeof readDeepModel>): Id[] {
+    const out: Id[] = [];
+    for (const x of m.elements.values()) {
+        if (x.cls === 'Clabject') out.push(x.id);
+        if (x.cls === 'Model') out.push(x.id, ...x.ownedEnumerations);
+    }
+    return out;
+}
+
+/**
+ * The nodes the layout covers: `nodes`, plus the drawn nodes of m's elements that `nodes` lacks.
+ * EditorV2 replaces the canvas's nodes with what hostHooks.layout returns (EditorV2.tsx:4097). On a first open the
+ * populate run's later vertices are drawn while the layout runs (measured 2026-12-10, s7Layout C7: 9 nodes drawn at
+ * 453 ms, 13 at 981 ms, 9 again at 1294 ms after the layout's setNodes), so a node left out here vanishes from the
+ * canvas. So, with the tab mounted, the layout waits within PLACE_WAIT_MS until every level, clabject and owned
+ * enumeration of m is drawn, and adds each drawn one that `nodes` lacks, built as useJjomSync builds it
+ * (jjomVertexToRFNode, loaded lazily). Only drawn nodes are added: useJjomSync has already put them on the canvas, so
+ * it does not add them again.
+ */
+async function withDrawnNodes(m: ReturnType<typeof readDeepModel>, tab: Element | null, nodes: Node[]): Promise<Node[]> {
+    if (!tab) return nodes;
+    const ids = drawnElementIds(m);
+    const drawn = (): Id[] => {
+        const out: Id[] = [];
+        for (const id of ids) {
+            const v = vertexOf(id);
+            if (v != null && drawnSize(tab, v) != null) out.push(v);
+        }
+        return out;
+    };
+    const end = Date.now() + PLACE_WAIT_MS;
+    let vids = drawn();
+    while (vids.length < ids.length && Date.now() < end) { await sleep(PLACE_POLL_MS); vids = drawn(); }
+    const have = new Set(nodes.map((n) => n.id));
+    const missing = vids.filter((v) => !have.has(v));
+    if (missing.length === 0) return nodes;
+    const { jjomVertexToRFNode } = await import('../editor-v2/utils/jjomTransformers');
+    const extra: Node[] = [];
+    for (const v of missing) {
+        const n = jjomVertexToRFNode(LPointerTargetable.fromPointer(v as never));
+        if (n) extra.push(n);
+    }
+    return [...nodes, ...extra];
+}
+
+/** The MLM tab's hooks: hidePalette, disableDuplicate, nodeMenuItems, onDeleteRequest, onEdgeDeleteRequest and layout.
+ *  Building them also sets executorHooks.placeNewNode (S7). */
 export function mlmHostHooks(modelId: Id, ui: MlmUi): EditorV2HostHooks {
+    // Idempotent: placeOnCanvas uses the modelId the executor passes, so any MLM tab's hooks may set it.
+    executorHooks.placeNewNode = placeOnCanvas;
     /** The delete takeover: runs the cascade, and reports what the user must see (C2, C7). */
     const run = async (ids: Id[], edgeIds: readonly string[]): Promise<void> => {
         try {
@@ -141,5 +285,5 @@ export function mlmHostHooks(modelId: Id, ui: MlmUi): EditorV2HostHooks {
         });
     };
 
-    return { hidePalette: true, disableDuplicate: true, nodeMenuItems, onDeleteRequest, onEdgeDeleteRequest };
+    return { hidePalette: true, disableDuplicate: true, nodeMenuItems, onDeleteRequest, onEdgeDeleteRequest, layout: (n, e) => mlmLayout(modelId, n, e) };
 }
